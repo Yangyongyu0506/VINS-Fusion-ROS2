@@ -253,6 +253,9 @@ int main(int argc, char **argv)
     printf("config_file: %s\n", config_file.c_str());
 
     readParameters(config_file);
+    estimator.roverGuard = n->declare_parameter<bool>("rover_guard", false)
+                           && STEREO && USE_IMU && MULTIPLE_THREAD;
+    registerPub(n);
     estimator.setParameter();
 
 #ifdef EIGEN_DONT_PARALLELIZE
@@ -260,9 +263,6 @@ int main(int argc, char **argv)
 #endif
 
     ROS_WARN("waiting for image and imu...");
-
-    registerPub(n);
-
 
     rclcpp::Subscription<sensor_msgs::msg::Imu>::SharedPtr sub_imu = NULL;
     if(USE_IMU)

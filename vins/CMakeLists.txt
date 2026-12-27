@@ -70,6 +70,12 @@ add_executable(vins_node src/rosNodeTest.cpp)
 ament_target_dependencies(vins_node rclcpp rcpputils std_msgs visualization_msgs geometry_msgs nav_msgs tf2 tf2_ros sensor_msgs camera_models)
 target_link_libraries(vins_node vins_lib) 
 
+if(BUILD_TESTING)
+  find_package(ament_cmake_gtest REQUIRED)
+  ament_add_gtest(test_vio_guard src/estimator/test_vio_guard.cpp)
+  target_link_libraries(test_vio_guard vins_lib)
+endif()
+
 install(TARGETS vins_node DESTINATION lib/${PROJECT_NAME})
 install(DIRECTORY launch DESTINATION share/${PROJECT_NAME})
 ament_package()

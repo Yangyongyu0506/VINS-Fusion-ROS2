@@ -9,6 +9,7 @@
 
 #pragma once
  
+#include <atomic>
 #include <thread>
 #include <mutex>
 #include <std_msgs/msg/header.h>
@@ -96,6 +97,26 @@ class Estimator
         MARGIN_SECOND_NEW = 1
     };
 
+    // Set before starting any worker. Only enabled on the stereo IMU rover.
+    bool roverGuard = false;
+    std::atomic<const char *> resetReason{nullptr};
+    std::mutex mTracker;
+    bool predictorReady = false;  // protected by mPropagate
+    double optimizedTime = -1;    // protected by mPropagate
+    int epoch = 0;
+    int stableFrames = 0;
+    int stereoMatches = 0;
+    int rejectedTracks = 0;
+    int weakFrames = 0;
+    double reprojectionPx = 0;
+    double acceptedTime = -1;
+    double lastImuTime = -1;      // protected by mBuf
+    bool haveStationaryWindow(double t);
+    void resetBackend();
+    void reportHealth(double t, const char *state, const char *reason);
+    void requestReset(const char *reason);
+    bool validateSolution();
+    bool publishable() const;
     std::mutex mProcess;
     std::mutex mBuf;
     std::mutex mPropagate;
@@ -128,7 +149,7 @@ class Estimator
     Vector3d back_P0, last_P, last_P0;
     double Headers[(WINDOW_SIZE + 1)];
 
-    IntegrationBase *pre_integrations[(WINDOW_SIZE + 1)];
+    IntegrationBase *pre_integrations[(WINDOW_SIZE + 1)]{};
     Vector3d acc_0, gyr_0;
 
     vector<double> dt_buf[(WINDOW_SIZE + 1)];
@@ -163,11 +184,11 @@ class Estimator
 
     int loop_window_index;
 
-    MarginalizationInfo *last_marginalization_info;
+    MarginalizationInfo *last_marginalization_info = nullptr;
     vector<double *> last_marginalization_parameter_blocks;
 
     map<double, ImageFrame> all_image_frame;
-    IntegrationBase *tmp_pre_integration;
+    IntegrationBase *tmp_pre_integration = nullptr;
 
     Eigen::Vector3d initP;
     Eigen::Matrix3d initR;

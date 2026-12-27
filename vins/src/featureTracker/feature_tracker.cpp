@@ -47,6 +47,8 @@ void reduceVector(vector<int> &v, vector<uchar> status)
 
 FeatureTracker::FeatureTracker()
 {
+    row = col = 0;
+    cur_time = prev_time = 0;
     stereo_cam = 0;
     n_id = 0;
     hasPrediction = false;

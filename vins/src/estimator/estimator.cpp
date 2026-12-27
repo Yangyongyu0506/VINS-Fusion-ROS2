@@ -75,6 +75,9 @@ void Estimator::clearState()
     frame_count = 0;
     solver_flag = INITIAL;
     initial_timestamp = 0;
+    if (STEREO && USE_IMU)
+        for (auto &entry : all_image_frame)
+            delete entry.second.pre_integration;
     all_image_frame.clear();
 
     if (tmp_pre_integration != nullptr)
@@ -115,7 +118,8 @@ void Estimator::setParameter()
     td = TD;
     g = G;
     cout << "set g " << g.transpose() << endl;
-    featureTracker.readIntrinsicParameter(CAM_NAMES);
+    if (featureTracker.m_camera.empty())
+        featureTracker.readIntrinsicParameter(CAM_NAMES);
 
     std::cout << "MULTIPLE_THREAD is " << MULTIPLE_THREAD << '\n';
     if (MULTIPLE_THREAD && !initThreadFlag)
@@ -166,6 +170,12 @@ void Estimator::changeSensorType(int use_imu, int use_stereo)
 
 void Estimator::inputImage(double t, const cv::Mat &_img, const cv::Mat &_img1)
 {
+    std::unique_lock<std::mutex> tracking(mTracker, std::defer_lock);
+    if (roverGuard)
+    {
+        tracking.lock();
+        if (resetReason.load()) return;
+    }
     inputImageCnt++;
     map<int, vector<pair<int, Eigen::Matrix<double, 7, 1>>>> featureFrame;
     TicToc featureTrackerTime;
@@ -205,19 +215,56 @@ void Estimator::inputImage(double t, const cv::Mat &_img, const cv::Mat &_img1)
 
 void Estimator::inputIMU(double t, const Vector3d &linearAcceleration, const Vector3d &angularVelocity)
 {
-    mBuf.lock();
-    accBuf.push(make_pair(t, linearAcceleration));
-    gyrBuf.push(make_pair(t, angularVelocity));
-    //printf("input imu with time %f \n", t);
-    mBuf.unlock();
-
-    if (solver_flag == NON_LINEAR)
+    if (roverGuard && (!std::isfinite(t) || !linearAcceleration.allFinite() ||
+                       !angularVelocity.allFinite() || linearAcceleration.norm() > 30. ||
+                       angularVelocity.norm() > 8.))
     {
-        mPropagate.lock();
-        fastPredictIMU(t, linearAcceleration, angularVelocity);
-        pubLatestOdometry(latest_P, latest_Q, latest_V, t);
-        mPropagate.unlock();
+        // Reject spikes before propagating even a single velocity sample.
+        // Repeated invalid samples during warm-up must not cause a reset loop.
+        std::lock_guard<std::mutex> lock(mBuf);
+        if (lastImuTime >= 0) requestReset("invalid_imu");
+        return;
     }
+    {
+        std::lock_guard<std::mutex> lock(mBuf);
+        if (roverGuard)
+        {
+            if (resetReason.load()) return;
+            if (lastImuTime >= 0 && (t <= lastImuTime || t - lastImuTime > .08))
+            {
+                requestReset("imu_gap");
+                return;
+            }
+            lastImuTime = t;
+            // Bound memory even when the first camera frame never arrives.
+            if (accBuf.size() >= 500)
+            {
+                accBuf.pop();
+                gyrBuf.pop();
+            }
+        }
+        accBuf.push(make_pair(t, linearAcceleration));
+        gyrBuf.push(make_pair(t, angularVelocity));
+    }
+    std::lock_guard<std::mutex> lock(mPropagate);
+    if (!predictorReady || resetReason.load() || t <= latest_time)
+        return;  // updateLatestStates may already have integrated this sample.
+    if (roverGuard && t - optimizedTime > .25)
+    {
+        // A USB burst can deliver a long run of IMUs just before the delayed
+        // stereo pair. Suspend extrapolation, but let a contiguous backend
+        // window catch up without resetting the visual origin.
+        if (t - optimizedTime > 1.) requestReset("visual_timeout");
+        return;
+    }
+    fastPredictIMU(t, linearAcceleration, angularVelocity);
+    if (roverGuard && (!latest_P.allFinite() || !latest_V.allFinite() ||
+                       !latest_Q.coeffs().allFinite() || latest_V.norm() > 2.))
+    {
+        requestReset("invalid_prediction");
+        return;
+    }
+    pubLatestOdometry(latest_P, latest_Q, latest_V, t);
 }
 
 void Estimator::inputFeature(double t, const map<int, vector<pair<int, Eigen::Matrix<double, 7, 1>>>> &featureFrame)
@@ -287,7 +334,11 @@ void Estimator::processMeasurements()
 {
     while (rclcpp::ok())
     {
-        // cout << "[processMeasurements]  loop - start" << endl;
+        if (resetReason.load())
+        {
+            resetBackend();
+            continue;
+        }
 
         pair<double, map<int, vector<pair<int, Eigen::Matrix<double, 7, 1> > > > > feature;
         vector<pair<double, Eigen::Vector3d>> accVector, gyrVector;
@@ -304,6 +355,7 @@ void Estimator::processMeasurements()
             while(1)
             {
                 if (!rclcpp::ok()) return;
+                if (resetReason.load()) break;
                 if ((!USE_IMU  || IMUAvailable(feature.first + td)))
                     break;
                 else
@@ -315,17 +367,38 @@ void Estimator::processMeasurements()
                     std::this_thread::sleep_for(dura);
                 }
             }
-            // cout << "2" << endl;
-            mBuf.lock();
-            if(USE_IMU)
+            if (resetReason.load()) continue;
+            std::unique_lock<std::mutex> buffer(mBuf);
+            if (roverGuard && !initFirstPoseFlag &&
+                (!haveStationaryWindow(curTime) || feature.second.size() < 15))
             {
-                // cout << "2-1)" << endl;
-                getIMUInterval(prevTime, curTime, accVector, gyrVector);
-                // cout << "2-2)" << endl;
+                featureBuf.pop();
+                buffer.unlock();
+                reportHealth(curTime, "waiting", "stationary_window");
+                continue;
             }
-
+            if (roverGuard && prevTime >= 0 &&
+                (curTime <= prevTime || curTime - prevTime > .4 ||
+                 accBuf.empty() || accBuf.front().first > prevTime + .08))
+            {
+                requestReset("input_gap");
+                continue;
+            }
+            if (USE_IMU && !getIMUInterval(prevTime, curTime, accVector, gyrVector))
+            {
+                featureBuf.pop();
+                continue;
+            }
             featureBuf.pop();
-            mBuf.unlock();
+            buffer.unlock();
+            if (roverGuard && solver_flag == INITIAL)
+            {
+                for (size_t i = 0; i < gyrVector.size(); ++i)
+                    if (gyrVector[i].second.norm() > .08 ||
+                        fabs(accVector[i].second.norm() - g.norm()) > .8)
+                        requestReset("moving_at_start");
+                if (resetReason.load()) continue;
+            }
 
             // cout << "3" << endl;
             if(USE_IMU)
@@ -346,9 +419,23 @@ void Estimator::processMeasurements()
             }
             // cout << "4" << endl;
 
-            mProcess.lock();
+            std::lock_guard<std::mutex> process(mProcess);
             processImage(feature.second, feature.first);
+            if (resetReason.load()) continue;
             prevTime = curTime;
+            if (roverGuard)
+            {
+                bool stale;
+                {
+                    std::lock_guard<std::mutex> lock(mBuf);
+                    stale = lastImuTime - curTime > .25;
+                }
+                const bool ready = publishable() && !stale;
+                reportHealth(curTime, ready ? "tracking" : "waiting",
+                             stale ? "catching_up" : weakFrames ? "weak_tracks" :
+                             (ready ? "ok" : "validating"));
+                if (!ready) continue;
+            }
 
             // cout << "5" << endl;
 
@@ -373,8 +460,6 @@ void Estimator::processMeasurements()
             pubKeyframe(*this);
             // cout << "5-5" << endl;
             pubTF(*this, header);
-            // cout << "5-6" << endl;
-            mProcess.unlock();
 
 
             // cout << "6" << endl;
@@ -481,6 +566,18 @@ void Estimator::processImage(const map<int, vector<pair<int, Eigen::Matrix<doubl
     ROS_DEBUG("Solving %d", frame_count);
     ROS_DEBUG("number of feature: %d", f_manager.getFeatureCount());
     Headers[frame_count] = header;
+    if (roverGuard)
+    {
+        stereoMatches = 0;
+        for (const auto &point : image)
+            if (point.second.size() == 2) ++stereoMatches;
+        if (solver_flag == INITIAL && (stereoMatches < 10 ||
+            (frame_count > 0 && f_manager.last_track_num < 12)))
+        {
+            requestReset("insufficient_start_tracks");
+            return;
+        }
+    }
 
     // Stereo uses this history only for the initial gyroscope bias.
     if (!STEREO || (USE_IMU && solver_flag == INITIAL))
@@ -552,6 +649,11 @@ void Estimator::processImage(const map<int, vector<pair<int, Eigen::Matrix<doubl
                     i++;
                 }
                 solveGyroscopeBias(all_image_frame, Bgs);
+                if (roverGuard && (!Bgs[0].allFinite() || Bgs[0].norm() > .08))
+                {
+                    requestReset("initial_gyro_bias");
+                    return;
+                }
                 for (auto &entry : all_image_frame)
                     delete entry.second.pre_integration;
                 all_image_frame.clear();
@@ -562,10 +664,11 @@ void Estimator::processImage(const map<int, vector<pair<int, Eigen::Matrix<doubl
                     pre_integrations[i]->repropagate(Vector3d::Zero(), Bgs[i]);
                 }
                 optimization();
+                if (!validateSolution()) return;
                 updateLatestStates();
                 solver_flag = NON_LINEAR;
                 slideWindow();
-                ROS_INFO("Initialization finish!");
+                if (!roverGuard) ROS_INFO("Initialization finish!");
             }
         }
 
@@ -607,6 +710,7 @@ void Estimator::processImage(const map<int, vector<pair<int, Eigen::Matrix<doubl
         // optimization
         TicToc t_solve;
         optimization();
+        if (resetReason.load()) return;
         ROS_DEBUG("solver costs: %f [ms]", t_solve.toc());
 
         set<int> removeIndex;
@@ -619,15 +723,8 @@ void Estimator::processImage(const map<int, vector<pair<int, Eigen::Matrix<doubl
         }
             
 
-        if (failureDetection())
-        {
-            ROS_WARN("failure detection!");
-            failure_occur = 1;
-            clearState();
-            setParameter();
-            ROS_WARN("system reboot!");
-            return;
-        }
+        rejectedTracks = static_cast<int>(removeIndex.size());
+        if (!validateSolution()) return;
 
         slideWindow();
         f_manager.removeFailures();
@@ -1022,53 +1119,124 @@ void Estimator::double2vector()
 
 }
 
+bool Estimator::publishable() const
+{
+    return !roverGuard || (stableFrames >= 8 && !weakFrames && !resetReason.load());
+}
+
+void Estimator::requestReset(const char *reason)
+{
+    const char *empty = nullptr;
+    resetReason.compare_exchange_strong(empty, reason);
+}
+
+// Backend thread only. Never re-enter clearState while processImage holds mProcess.
+// Pause tracking and IMU propagation before discarding all three input queues.
+void Estimator::resetBackend()
+{
+    const char *reason = resetReason.load();
+    ROS_WARN("VIO reset %d (%s). Waiting for a stationary stereo window.", epoch + 1, reason);
+    reportHealth(curTime, "reset", reason);
+    std::lock_guard<std::mutex> tracker(mTracker);
+    std::lock_guard<std::mutex> propagate(mPropagate);
+    std::lock_guard<std::mutex> buffer(mBuf);
+    predictorReady = false;
+    optimizedTime = acceptedTime = lastImuTime = -1;
+    stableFrames = weakFrames = stereoMatches = rejectedTracks = 0;
+    reprojectionPx = 0;
+    clearState();
+    f_manager.last_track_num = 0;
+    FeatureTracker fresh{};
+    fresh.m_camera.swap(featureTracker.m_camera);
+    fresh.stereo_cam = featureTracker.stereo_cam;
+    featureTracker = std::move(fresh);
+    key_poses.clear();
+    path.poses.clear();
+    ++epoch;
+    VINS_RESULT_PATH = OUTPUT_FOLDER + "/vio_reset_" + std::to_string(epoch) + ".csv";
+    setParameter();
+    resetReason.store(nullptr);
+}
+
+// Caller holds mBuf. Keep only a short contiguous, quiet interval for gravity.
+bool Estimator::haveStationaryWindow(double t)
+{
+    while (!accBuf.empty() && accBuf.front().first < t - 0.8)
+    {
+        accBuf.pop();
+        gyrBuf.pop();
+    }
+    if (accBuf.empty() || t - accBuf.front().first < 0.6)
+        return false;
+    auto a = accBuf;
+    auto w = gyrBuf;
+    int count = 0;
+    while (!a.empty() && a.front().first <= t)
+    {
+        if (fabs(a.front().second.norm() - g.norm()) > 0.8 || w.front().second.norm() > 0.08)
+            return false;
+        ++count;
+        a.pop();
+        w.pop();
+    }
+    return count >= 40;
+}
+
 bool Estimator::failureDetection()
 {
-    return false;
-    if (f_manager.last_track_num < 2)
+    const int i = WINDOW_SIZE;
+    const char *reason = nullptr;
+    if (!Ps[i].allFinite() || !Vs[i].allFinite() || !Rs[i].allFinite() ||
+        !Bas[i].allFinite() || !Bgs[i].allFinite() || fabs(Rs[i].determinant() - 1.) > .01)
+        reason = "nonfinite_state";
+    else if (Bas[i].norm() > 2.5 || Bgs[i].norm() > .25)
+        reason = "imu_bias";
+    else if (Vs[i].norm() > 2.)
+        reason = "speed";
+    else if (stableFrames < 8 && (Vs[i].norm() > .12 || Ps[i].norm() > .10))
+        reason = "unstable_start";
+    else if (acceptedTime >= 0)
     {
-        ROS_INFO(" little feature %d", f_manager.last_track_num);
-        //return true;
+        const double dt = Headers[i] - acceptedTime;
+        const double distance = (Ps[i] - last_P).norm();
+        const double angle = Eigen::AngleAxisd(last_R.transpose() * Rs[i]).angle();
+        if (dt <= 0 || dt > .4 || distance > .04 + 2.*dt || angle > .08 + 5.*dt)
+            reason = "pose_jump";
     }
-    if (Bas[WINDOW_SIZE].norm() > 2.5)
-    {
-        ROS_INFO(" big IMU acc bias estimation %f", Bas[WINDOW_SIZE].norm());
+    if (reason)
+        requestReset(reason);
+    return resetReason.load() != nullptr;
+}
+
+bool Estimator::validateSolution()
+{
+    if (!roverGuard)
         return true;
-    }
-    if (Bgs[WINDOW_SIZE].norm() > 1.0)
+    if (failureDetection())
+        return false;
+    // Use the same normalized focal length and 3 px limit as outlier rejection.
+    // A single corrupt solve must not seed the published IMU prediction.
+    if (!std::isfinite(reprojectionPx) || reprojectionPx > 3. ||
+        f_manager.last_track_num < 10 || stereoMatches < 6 ||
+        rejectedTracks > f_manager.last_track_num / 2)
     {
-        ROS_INFO(" big IMU gyr bias estimation %f", Bgs[WINDOW_SIZE].norm());
-        return true;
+        if (stableFrames < 8) stableFrames = 0;
+        if (++weakFrames >= 3)
+        {
+            requestReset("lost_tracks");
+            return false;
+        }
     }
-    /*
-    if (tic(0) > 1)
+    else
     {
-        ROS_INFO(" big extri param estimation %d", tic(0) > 1);
-        return true;
+        weakFrames = 0;
+        if (stableFrames < 8 && ++stableFrames == 8)
+            ROS_INFO("VIO epoch %d validated, enabling odometry", epoch);
     }
-    */
-    Vector3d tmp_P = Ps[WINDOW_SIZE];
-    if ((tmp_P - last_P).norm() > 5)
-    {
-        //ROS_INFO(" big translation");
-        //return true;
-    }
-    if (abs(tmp_P.z() - last_P.z()) > 1)
-    {
-        //ROS_INFO(" big z translation");
-        //return true; 
-    }
-    Matrix3d tmp_R = Rs[WINDOW_SIZE];
-    Matrix3d delta_R = tmp_R.transpose() * last_R;
-    Quaterniond delta_Q(delta_R);
-    double delta_angle;
-    delta_angle = acos(delta_Q.w()) * 2.0 / 3.14 * 180.0;
-    if (delta_angle > 50)
-    {
-        ROS_INFO(" big delta_angle ");
-        //return true;
-    }
-    return false;
+    acceptedTime = Headers[WINDOW_SIZE];
+    last_P = Ps[WINDOW_SIZE];
+    last_R = Rs[WINDOW_SIZE];
+    return true;
 }
 
 void Estimator::optimization()
@@ -1199,12 +1367,17 @@ void Estimator::optimization()
     TicToc t_solver;
     ceres::Solver::Summary summary;
     ceres::Solve(options, &problem, &summary);
+    if (roverGuard && !summary.IsSolutionUsable())
+    {
+        requestReset("solver_failure");
+        return;
+    }
     //cout << summary.BriefReport() << endl;
     ROS_DEBUG("Iterations : %d", static_cast<int>(summary.iterations.size()));
     //printf("solver costs: %f \n", t_solver.toc());
 
     double2vector();
-    //printf("frame_count: %d \n", frame_count);
+    if (roverGuard && failureDetection()) return;
 
     if(frame_count < WINDOW_SIZE)
         return;
@@ -1594,6 +1767,8 @@ void Estimator::outliersRejection(set<int> &removeIndex)
 {
     //return;
     int feature_index = -1;
+    double totalError = 0;
+    int measurements = 0;
     for (auto &it_per_id : f_manager.feature)
     {
         double err = 0;
@@ -1643,11 +1818,15 @@ void Estimator::outliersRejection(set<int> &removeIndex)
                 }       
             }
         }
-        double ave_err = err / errCnt;
-        if(ave_err * FOCAL_LENGTH > 3)
+        if (!std::isfinite(err) || !errCnt || err * FOCAL_LENGTH > 3 * errCnt)
             removeIndex.insert(it_per_id.feature_id);
-
+        if (std::isfinite(err))
+        {
+            totalError += err;
+            measurements += errCnt;
+        }
     }
+    reprojectionPx = measurements ? FOCAL_LENGTH * totalError / measurements : 0;
 }
 
 void Estimator::fastPredictIMU(double t, Eigen::Vector3d linear_acceleration, Eigen::Vector3d angular_velocity)
@@ -1668,7 +1847,8 @@ void Estimator::fastPredictIMU(double t, Eigen::Vector3d linear_acceleration, Ei
 void Estimator::updateLatestStates()
 {
     mPropagate.lock();
-    latest_time = Headers[frame_count] + td;
+    predictorReady = publishable();
+    optimizedTime = latest_time = Headers[frame_count] + td;
     latest_P = Ps[frame_count];
     latest_Q = Rs[frame_count];
     latest_V = Vs[frame_count];

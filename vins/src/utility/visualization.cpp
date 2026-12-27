@@ -8,6 +8,29 @@
  *******************************************************/
 
 #include "visualization.h"
+#include <iomanip>
+#include <sstream>
+#include <std_msgs/msg/string.hpp>
+
+static rclcpp::Publisher<std_msgs::msg::String>::SharedPtr pub_health;
+void Estimator::reportHealth(double t, const char *state, const char *reason)
+{
+    if (!pub_health || !rclcpp::ok()) return;
+    const auto safe = [](double v) { return std::isfinite(v) ? v : -1.; };
+    std::ostringstream s;
+    s << std::setprecision(16) << "{\"stamp\":" << safe(t)
+      << ",\"epoch\":" << epoch << ",\"state\":\"" << state
+      << "\",\"reason\":\"" << reason << "\",\"tracked\":" << f_manager.last_track_num
+      << ",\"stereo\":" << stereoMatches << ",\"rejected\":" << rejectedTracks
+      << ",\"mean_reprojection_px\":" << safe(reprojectionPx)
+      << ",\"speed_m_s\":" << safe(Vs[WINDOW_SIZE].norm())
+      << ",\"acc_bias\":" << safe(Bas[WINDOW_SIZE].norm())
+      << ",\"gyro_bias\":" << safe(Bgs[WINDOW_SIZE].norm()) << "}";
+    std_msgs::msg::String status;
+    status.data = s.str();
+    pub_health->publish(status);
+}
+
 
 // using namespace ros;
 using namespace Eigen;
@@ -33,9 +56,12 @@ size_t pub_counter = 0;
 
 void registerPub(rclcpp::Node::SharedPtr n)
 {
-    pub_latest_odometry = n->create_publisher<nav_msgs::msg::Odometry>("imu_propagate", 1000);
-    pub_path = n->create_publisher<nav_msgs::msg::Path>("path", 5);
-    pub_odometry = n->create_publisher<nav_msgs::msg::Odometry>("odometry", 1000);
+    // Bound retransmit history for slow reliable readers. At 200/12.5 Hz
+    // the old 1000-sample histories could retain 5/80 seconds of motion.
+    pub_latest_odometry = n->create_publisher<nav_msgs::msg::Odometry>("imu_propagate", 4);
+    pub_health = n->create_publisher<std_msgs::msg::String>("health", 5);
+    pub_path = n->create_publisher<nav_msgs::msg::Path>("path", 1);
+    pub_odometry = n->create_publisher<nav_msgs::msg::Odometry>("odometry", 2);
     pub_point_cloud = n->create_publisher<sensor_msgs::msg::PointCloud>("point_cloud", 1000);
     pub_margin_cloud = n->create_publisher<sensor_msgs::msg::PointCloud>("margin_cloud", 1000);
     pub_key_poses = n->create_publisher<visualization_msgs::msg::Marker>("key_poses", 1000);
@@ -53,6 +79,7 @@ void registerPub(rclcpp::Node::SharedPtr n)
 // Drop ROS entities while the owning node and ROS context still exist.
 void releasePublishers()
 {
+    pub_health.reset();
     pub_odometry.reset();
     pub_latest_odometry.reset();
     pub_path.reset();
@@ -189,7 +216,8 @@ void pubOdometry(const Estimator &estimator, const std_msgs::msg::Header &header
         path.header.frame_id = "vins_world";
         if (path.poses.size() >= 3000) path.poses.erase(path.poses.begin(), path.poses.begin()+500);
         path.poses.push_back(pose_stamped);
-        pub_path->publish(path);
+        if (pub_path->get_subscription_count() > 0)
+            pub_path->publish(path);
 
         // write result to file
         ofstream foutC(VINS_RESULT_PATH, ios::app);
