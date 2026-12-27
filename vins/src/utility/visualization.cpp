@@ -34,7 +34,7 @@ size_t pub_counter = 0;
 void registerPub(rclcpp::Node::SharedPtr n)
 {
     pub_latest_odometry = n->create_publisher<nav_msgs::msg::Odometry>("imu_propagate", 1000);
-    pub_path = n->create_publisher<nav_msgs::msg::Path>("path", 1000);
+    pub_path = n->create_publisher<nav_msgs::msg::Path>("path", 5);
     pub_odometry = n->create_publisher<nav_msgs::msg::Odometry>("odometry", 1000);
     pub_point_cloud = n->create_publisher<sensor_msgs::msg::PointCloud>("point_cloud", 1000);
     pub_margin_cloud = n->create_publisher<sensor_msgs::msg::PointCloud>("margin_cloud", 1000);
@@ -50,6 +50,23 @@ void registerPub(rclcpp::Node::SharedPtr n)
     cameraposevisual.setLineWidth(0.01);
 }
 
+// Drop ROS entities while the owning node and ROS context still exist.
+void releasePublishers()
+{
+    pub_odometry.reset();
+    pub_latest_odometry.reset();
+    pub_path.reset();
+    pub_point_cloud.reset();
+    pub_margin_cloud.reset();
+    pub_key_poses.reset();
+    pub_camera_pose.reset();
+    pub_camera_pose_visual.reset();
+    pub_keyframe_pose.reset();
+    pub_keyframe_point.reset();
+    pub_extrinsic.reset();
+    pub_image_track.reset();
+}
+
 void pubLatestOdometry(const Eigen::Vector3d &P, const Eigen::Quaterniond &Q, const Eigen::Vector3d &V, double t)
 {
     nav_msgs::msg::Odometry odometry;
@@ -59,7 +76,8 @@ void pubLatestOdometry(const Eigen::Vector3d &P, const Eigen::Quaterniond &Q, co
     odometry.header.stamp.sec = sec_ts;
     odometry.header.stamp.nanosec = nsec_ts;
 
-    odometry.header.frame_id = "world";
+    odometry.header.frame_id = "vins_world";
+    odometry.child_frame_id = "vins_body";
     odometry.pose.pose.position.x = P.x();
     odometry.pose.pose.position.y = P.y();
     odometry.pose.pose.position.z = P.z();
@@ -67,16 +85,17 @@ void pubLatestOdometry(const Eigen::Vector3d &P, const Eigen::Quaterniond &Q, co
     odometry.pose.pose.orientation.y = Q.y();
     odometry.pose.pose.orientation.z = Q.z();
     odometry.pose.pose.orientation.w = Q.w();
-    odometry.twist.twist.linear.x = V.x();
-    odometry.twist.twist.linear.y = V.y();
-    odometry.twist.twist.linear.z = V.z();
+    const Eigen::Vector3d local_v = Q.inverse() * V;
+    odometry.twist.twist.linear.x = local_v.x();
+    odometry.twist.twist.linear.y = local_v.y();
+    odometry.twist.twist.linear.z = local_v.z();
     pub_latest_odometry->publish(odometry);
 }
 
 void pubTrackImage(const cv::Mat &imgTrack, const double t)
 {
     std_msgs::msg::Header header;
-    header.frame_id = "world";
+    header.frame_id = "vins_world";
 
     int sec_ts = (int)t;
     uint nsec_ts = (uint)((t - sec_ts) * 1e9);
@@ -84,8 +103,15 @@ void pubTrackImage(const cv::Mat &imgTrack, const double t)
     header.stamp.nanosec = nsec_ts;
 
     // sensor_msgs::msg::ImagePtr 
-    sensor_msgs::msg::Image::SharedPtr imgTrackMsg = cv_bridge::CvImage(header, "bgr8", imgTrack).toImageMsg();
-    pub_image_track->publish(*imgTrackMsg);
+    if (!pub_image_track->get_subscription_count() || imgTrack.empty()) return;
+    sensor_msgs::msg::Image msg;
+    msg.header = header;
+    msg.encoding = "bgr8";
+    msg.width = imgTrack.cols;
+    msg.height = imgTrack.rows;
+    msg.step = 3 * msg.width;
+    msg.data.assign(imgTrack.datastart, imgTrack.dataend);
+    pub_image_track->publish(msg);
 }
 
 
@@ -138,8 +164,8 @@ void pubOdometry(const Estimator &estimator, const std_msgs::msg::Header &header
     {
         nav_msgs::msg::Odometry odometry;
         odometry.header = header;
-        odometry.header.frame_id = "world";
-        odometry.child_frame_id = "world";
+        odometry.header.frame_id = "vins_world";
+        odometry.child_frame_id = "vins_body";
         Quaterniond tmp_Q;
         tmp_Q = Quaterniond(estimator.Rs[WINDOW_SIZE]);
         odometry.pose.pose.position.x = estimator.Ps[WINDOW_SIZE].x();
@@ -149,24 +175,26 @@ void pubOdometry(const Estimator &estimator, const std_msgs::msg::Header &header
         odometry.pose.pose.orientation.y = tmp_Q.y();
         odometry.pose.pose.orientation.z = tmp_Q.z();
         odometry.pose.pose.orientation.w = tmp_Q.w();
-        odometry.twist.twist.linear.x = estimator.Vs[WINDOW_SIZE].x();
-        odometry.twist.twist.linear.y = estimator.Vs[WINDOW_SIZE].y();
-        odometry.twist.twist.linear.z = estimator.Vs[WINDOW_SIZE].z();
+        const Eigen::Vector3d local_v = tmp_Q.inverse() * estimator.Vs[WINDOW_SIZE];
+        odometry.twist.twist.linear.x = local_v.x();
+        odometry.twist.twist.linear.y = local_v.y();
+        odometry.twist.twist.linear.z = local_v.z();
         pub_odometry->publish(odometry);
 
         geometry_msgs::msg::PoseStamped pose_stamped;
         pose_stamped.header = header;
-        pose_stamped.header.frame_id = "world";
+        pose_stamped.header.frame_id = "vins_world";
         pose_stamped.pose = odometry.pose.pose;
         path.header = header;
-        path.header.frame_id = "world";
+        path.header.frame_id = "vins_world";
+        if (path.poses.size() >= 3000) path.poses.erase(path.poses.begin(), path.poses.begin()+500);
         path.poses.push_back(pose_stamped);
         pub_path->publish(path);
 
         // write result to file
         ofstream foutC(VINS_RESULT_PATH, ios::app);
         foutC.setf(ios::fixed, ios::floatfield);
-        foutC.precision(0);
+        foutC.precision(9);
         foutC << header.stamp.sec + header.stamp.nanosec * (1e-9) << ",";
         foutC.precision(5);
         foutC << estimator.Ps[WINDOW_SIZE].x() << ","
@@ -180,10 +208,6 @@ void pubOdometry(const Estimator &estimator, const std_msgs::msg::Header &header
               << estimator.Vs[WINDOW_SIZE].y() << ","
               << estimator.Vs[WINDOW_SIZE].z() << "," << endl;
         foutC.close();
-        Eigen::Vector3d tmp_T = estimator.Ps[WINDOW_SIZE];
-        printf("time: %f, t: %f %f %f q: %f %f %f %f \n", header.stamp.sec + header.stamp.nanosec * (1e-9),
-                                                          tmp_T.x(), tmp_T.y(), tmp_T.z(),
-                                                          tmp_Q.w(), tmp_Q.x(), tmp_Q.y(), tmp_Q.z());
     }
 }
 
@@ -193,7 +217,7 @@ void pubKeyPoses(const Estimator &estimator, const std_msgs::msg::Header &header
         return;
     visualization_msgs::msg::Marker key_poses;
     key_poses.header = header;
-    key_poses.header.frame_id = "world";
+    key_poses.header.frame_id = "vins_world";
     key_poses.ns = "key_poses";
     key_poses.type = visualization_msgs::msg::Marker::SPHERE_LIST;
     key_poses.action = visualization_msgs::msg::Marker::ADD;
@@ -233,7 +257,7 @@ void pubCameraPose(const Estimator &estimator, const std_msgs::msg::Header &head
 
         nav_msgs::msg::Odometry odometry;
         odometry.header = header;
-        odometry.header.frame_id = "world";
+        odometry.header.frame_id = "vins_world";
         odometry.pose.pose.position.x = P.x();
         odometry.pose.pose.position.y = P.y();
         odometry.pose.pose.position.z = P.z();
@@ -347,7 +371,7 @@ void pubTF(const Estimator &estimator, const std_msgs::msg::Header &header)
 
 
     // transform.header.stamp = header.stamp;
-    transform.header.frame_id = "world";
+    transform.header.frame_id = "vins_world";
     transform.child_frame_id = "body";
 
     transform.transform.translation.x = correct_t(0);
@@ -402,7 +426,7 @@ void pubTF(const Estimator &estimator, const std_msgs::msg::Header &header)
     
     nav_msgs::msg::Odometry odometry;
     odometry.header = header;
-    odometry.header.frame_id = "world";
+    odometry.header.frame_id = "vins_world";
     odometry.pose.pose.position.x = estimator.tic[0].x();
     odometry.pose.pose.position.y = estimator.tic[0].y();
     odometry.pose.pose.position.z = estimator.tic[0].z();
@@ -440,8 +464,8 @@ void pubTF(const Estimator &estimator, const std_msgs::msg::Header &header)
 //     q.setY(correct_q.y());
 //     q.setZ(correct_q.z());
 //     transform.setRotation(q);
-//     // br->sendTransform(tf2::StampedTransform(transform, header.stamp, "world", "body"));
-//     br->sendTransform(tf2::StampedTransform(transform, header.stamp, "world", "body"));
+//     // br->sendTransform(tf2::StampedTransform(transform, header.stamp, "vins_world", "body"));
+//     br->sendTransform(tf2::StampedTransform(transform, header.stamp, "vins_world", "body"));
 
 //     // camera frame
 //     transform.setOrigin(tf2::Vector3(estimator.tic[0].x(),
@@ -458,7 +482,7 @@ void pubTF(const Estimator &estimator, const std_msgs::msg::Header &header)
     
 //     nav_msgs::msg::Odometry odometry;
 //     odometry.header = header;
-//     odometry.header.frame_id = "world";
+//     odometry.header.frame_id = "vins_world";
 //     odometry.pose.pose.position.x = estimator.tic[0].x();
 //     odometry.pose.pose.position.y = estimator.tic[0].y();
 //     odometry.pose.pose.position.z = estimator.tic[0].z();
@@ -488,7 +512,7 @@ void pubKeyframe(const Estimator &estimator)
         odometry.header.stamp.sec = sec_ts;
         odometry.header.stamp.nanosec = nsec_ts;
 
-        odometry.header.frame_id = "world";
+        odometry.header.frame_id = "vins_world";
         odometry.pose.pose.position.x = P.x();
         odometry.pose.pose.position.y = P.y();
         odometry.pose.pose.position.z = P.z();
@@ -508,7 +532,7 @@ void pubKeyframe(const Estimator &estimator)
         point_cloud.header.stamp.sec = sec_ts;
         point_cloud.header.stamp.nanosec = nsec_ts;
 
-        point_cloud.header.frame_id = "world";
+        point_cloud.header.frame_id = "vins_world";
         for (auto &it_per_id : estimator.f_manager.feature)
         {
             int frame_size = it_per_id.feature_per_frame.size();

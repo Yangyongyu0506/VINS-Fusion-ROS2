@@ -19,7 +19,7 @@ Estimator::Estimator(): f_manager{Rs}
 
 Estimator::~Estimator()
 {
-    if (MULTIPLE_THREAD)
+    if (processThread.joinable())
     {
         processThread.join();
         printf("join thread \n");
@@ -187,14 +187,14 @@ void Estimator::inputImage(double t, const cv::Mat &_img, const cv::Mat &_img1)
         if(inputImageCnt % 2 == 0)
         {
             mBuf.lock();
-            featureBuf.push(make_pair(t, featureFrame));
+            if (featureBuf.size() < 10) featureBuf.push(make_pair(t, featureFrame));
             mBuf.unlock();
         }
     }
     else
     {
         mBuf.lock();
-        featureBuf.push(make_pair(t, featureFrame));
+        if (featureBuf.size() < 10) featureBuf.push(make_pair(t, featureFrame));
         mBuf.unlock();
         TicToc processTime;
         processMeasurements();
@@ -275,7 +275,7 @@ bool Estimator::getIMUInterval(double t0, double t1, vector<pair<double, Eigen::
 
 bool Estimator::IMUAvailable(double t)
 {
-    std::cout << t << " " << accBuf.back().first << std::endl;
+    std::lock_guard<std::mutex> lock(mBuf);
     if(!accBuf.empty() && t <= accBuf.back().first) {
         return true;
     } else {
@@ -285,25 +285,30 @@ bool Estimator::IMUAvailable(double t)
 
 void Estimator::processMeasurements()
 {
-    while (1)
+    while (rclcpp::ok())
     {
         // cout << "[processMeasurements]  loop - start" << endl;
 
         pair<double, map<int, vector<pair<int, Eigen::Matrix<double, 7, 1> > > > > feature;
         vector<pair<double, Eigen::Vector3d>> accVector, gyrVector;
-        if(!featureBuf.empty())
+        bool has_feature = false;
         {
-            // cout << "1" << endl;
-            feature = featureBuf.front();
+            std::lock_guard<std::mutex> lock(mBuf);
+            has_feature = !featureBuf.empty();
+            if (has_feature) feature = featureBuf.front();
+        }
+        if (has_feature)
+        {
             curTime = feature.first + td;
             // std::cout << "t0: " << std::fixed << curTime << std::endl;
             while(1)
             {
+                if (!rclcpp::ok()) return;
                 if ((!USE_IMU  || IMUAvailable(feature.first + td)))
                     break;
                 else
                 {
-                    printf("wait for imu ... \n");
+
                     if (! MULTIPLE_THREAD)
                         return;
                     std::chrono::milliseconds dura(5);
@@ -350,7 +355,7 @@ void Estimator::processMeasurements()
             printStatistics(*this, 0);
 
             std_msgs::msg::Header header;
-            header.frame_id = "world";
+            header.frame_id = "vins_world";
 
             int sec_ts = (int)feature.first;
             uint nsec_ts = (uint)((feature.first - sec_ts) * 1e9);
@@ -433,7 +438,7 @@ void Estimator::processIMU(double t, double dt, const Vector3d &linear_accelerat
     if (frame_count != 0)
     {
         pre_integrations[frame_count]->push_back(dt, linear_acceleration, angular_velocity);
-        //if(solver_flag != NON_LINEAR)
+        if (tmp_pre_integration)
             tmp_pre_integration->push_back(dt, linear_acceleration, angular_velocity);
 
         dt_buf[frame_count].push_back(dt);
@@ -457,7 +462,7 @@ void Estimator::processImage(const map<int, vector<pair<int, Eigen::Matrix<doubl
 {
 
 
-    cout << std::fixed << header << endl;
+
 
     ROS_DEBUG("new image coming ------------------------------------------");
     ROS_DEBUG("Adding feature points %lu", image.size());
@@ -477,10 +482,14 @@ void Estimator::processImage(const map<int, vector<pair<int, Eigen::Matrix<doubl
     ROS_DEBUG("number of feature: %d", f_manager.getFeatureCount());
     Headers[frame_count] = header;
 
-    ImageFrame imageframe(image, header);
-    imageframe.pre_integration = tmp_pre_integration;
-    all_image_frame.insert(make_pair(header, imageframe));
-    tmp_pre_integration = new IntegrationBase{acc_0, gyr_0, Bas[frame_count], Bgs[frame_count]};
+    // Stereo uses this history only for the initial gyroscope bias.
+    if (!STEREO || (USE_IMU && solver_flag == INITIAL))
+    {
+        ImageFrame imageframe(image, header);
+        imageframe.pre_integration = tmp_pre_integration;
+        all_image_frame.insert(make_pair(header, imageframe));
+        tmp_pre_integration = new IntegrationBase{acc_0, gyr_0, Bas[frame_count], Bgs[frame_count]};
+    }
 
     if(ESTIMATE_EXTRINSIC == 2)
     {
@@ -543,6 +552,11 @@ void Estimator::processImage(const map<int, vector<pair<int, Eigen::Matrix<doubl
                     i++;
                 }
                 solveGyroscopeBias(all_image_frame, Bgs);
+                for (auto &entry : all_image_frame)
+                    delete entry.second.pre_integration;
+                all_image_frame.clear();
+                delete tmp_pre_integration;
+                tmp_pre_integration = nullptr;
                 for (int i = 0; i <= WINDOW_SIZE; i++)
                 {
                     pre_integrations[i]->repropagate(Vector3d::Zero(), Bgs[i]);
@@ -593,7 +607,7 @@ void Estimator::processImage(const map<int, vector<pair<int, Eigen::Matrix<doubl
         // optimization
         TicToc t_solve;
         optimization();
-        ROS_INFO("solver costs: %f [ms]", t_solve.toc());
+        ROS_DEBUG("solver costs: %f [ms]", t_solve.toc());
 
         set<int> removeIndex;
         outliersRejection(removeIndex);
@@ -1167,13 +1181,8 @@ void Estimator::optimization()
     //printf("prepare for ceres: %f \n", t_prepare.toc());
 
     ceres::Solver::Options options;
+    options.linear_solver_type = ceres::DENSE_SCHUR;
 
-    if (USE_GPU_CERES)
-        // std::cout << "1" << endl;
-        options.dense_linear_algebra_library_type = ceres::CUDA;
-    else
-        // std::cout << "2" << endl;
-        options.linear_solver_type = ceres::DENSE_SCHUR;
 
     //options.num_threads = 2;
     options.trust_region_strategy_type = ceres::DOGLEG;
@@ -1443,7 +1452,7 @@ void Estimator::slideWindow()
                 angular_velocity_buf[WINDOW_SIZE].clear();
             }
 
-            if (true || solver_flag == INITIAL)
+            if (!STEREO)
             {
                 map<double, ImageFrame>::iterator it_0;
                 it_0 = all_image_frame.find(t_0);

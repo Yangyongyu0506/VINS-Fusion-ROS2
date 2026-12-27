@@ -16,10 +16,10 @@ find_package(visualization_msgs REQUIRED)
 find_package(nav_msgs REQUIRED)
 find_package(tf2 REQUIRED)
 find_package(tf2_ros REQUIRED)
-find_package(cv_bridge REQUIRED)
+find_package(sensor_msgs REQUIRED)
 find_package(camera_models REQUIRED)
-find_package(image_transport REQUIRED)
-find_package(rosbag2_transport REQUIRED)
+
+
 find_package(ament_cmake_python REQUIRED)
 find_package(rclpy REQUIRED)
 
@@ -64,66 +64,12 @@ add_library(vins_lib
     src/featureTracker/feature_tracker.cpp)
 target_link_libraries(vins_lib  ${OpenCV_LIBS} ${CERES_LIBRARIES})
 
-ament_target_dependencies(vins_lib rclcpp rcpputils std_msgs visualization_msgs geometry_msgs nav_msgs tf2 tf2_ros cv_bridge camera_models image_transport)
+ament_target_dependencies(vins_lib rclcpp rcpputils std_msgs visualization_msgs geometry_msgs nav_msgs tf2 tf2_ros sensor_msgs camera_models)
 
 add_executable(vins_node src/rosNodeTest.cpp)
-ament_target_dependencies(vins_node rclcpp rcpputils std_msgs visualization_msgs geometry_msgs nav_msgs tf2 tf2_ros cv_bridge camera_models image_transport)
+ament_target_dependencies(vins_node rclcpp rcpputils std_msgs visualization_msgs geometry_msgs nav_msgs tf2 tf2_ros sensor_msgs camera_models)
 target_link_libraries(vins_node vins_lib) 
 
-add_executable(of_node src/pureOF.cpp)
-ament_target_dependencies(of_node rclcpp rcpputils std_msgs visualization_msgs geometry_msgs nav_msgs tf2 tf2_ros cv_bridge camera_models image_transport)
-
-add_executable(kitti_odom_test src/KITTIOdomTest.cpp)
-ament_target_dependencies(kitti_odom_test rclcpp rcpputils std_msgs visualization_msgs geometry_msgs nav_msgs tf2 tf2_ros cv_bridge camera_models image_transport)
-target_link_libraries(kitti_odom_test vins_lib) 
-
-add_executable(kitti_gps_test src/KITTIGPSTest.cpp)
-ament_target_dependencies(kitti_gps_test rclcpp rcpputils std_msgs visualization_msgs geometry_msgs nav_msgs tf2 tf2_ros cv_bridge camera_models image_transport)
-target_link_libraries(kitti_gps_test vins_lib) 
-
-add_executable(simple_bag_reader src/readBag.cpp)
-ament_target_dependencies(simple_bag_reader rclcpp rosbag2_transport geometry_msgs)
-
-install(TARGETS
-  simple_bag_reader
-  DESTINATION lib/${PROJECT_NAME}
-)
-
-# added from DEBUG
-
-# Install launch files
-install(
-  DIRECTORY launch
-  DESTINATION share/${PROJECT_NAME}
-)
-
-# Install nodes
-install(
-  TARGETS vins_node
-  DESTINATION lib/${PROJECT_NAME}
-)
-
-install(
-  TARGETS of_node
-  DESTINATION lib/${PROJECT_NAME}
-)
-
-
-
-# Install binaries
-#install(TARGETS vins_node kitti_odom_test kitti_gps_test vins_lib
-#    ARCHIVE DESTINATION lib
-#    LIBRARY DESTINATION lib
-#    RUNTIME DESTINATION bin
-#)
-
-# Install launch files
-#install(DIRECTORY
-#    launch
-#    # config
-#    # rviz
-#    DESTINATION share/${PROJECT_NAME}
-#    )
-
-
+install(TARGETS vins_node DESTINATION lib/${PROJECT_NAME})
+install(DIRECTORY launch DESTINATION share/${PROJECT_NAME})
 ament_package()

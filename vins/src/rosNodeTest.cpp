@@ -15,18 +15,19 @@
 #include <thread>
 #include <mutex>
 #include <rclcpp/rclcpp.hpp>
-#include <cv_bridge/cv_bridge.h>
+#include <sensor_msgs/msg/image.hpp>
 #include <opencv2/opencv.hpp>
 #include "estimator/estimator.h"
 #include "estimator/parameters.h"
 #include "utility/visualization.h"
 
+void releasePublishers();
 Estimator estimator;
 
-queue<sensor_msgs::msg::Imu::ConstPtr> imu_buf;
-queue<sensor_msgs::msg::PointCloud::ConstPtr> feature_buf;
-queue<sensor_msgs::msg::Image::ConstPtr> img0_buf;
-queue<sensor_msgs::msg::Image::ConstPtr> img1_buf;
+queue<sensor_msgs::msg::Imu::ConstSharedPtr> imu_buf;
+queue<sensor_msgs::msg::PointCloud::ConstSharedPtr> feature_buf;
+queue<sensor_msgs::msg::Image::ConstSharedPtr> img0_buf;
+queue<sensor_msgs::msg::Image::ConstSharedPtr> img1_buf;
 std::mutex m_buf;
 
 // header: 1403715278
@@ -34,6 +35,7 @@ void img0_callback(const sensor_msgs::msg::Image::SharedPtr img_msg)
 {
     m_buf.lock();
     // std::cout << "Left : " << img_msg->header.stamp.sec << "." << img_msg->header.stamp.nanosec << endl;
+    if (img0_buf.size() >= 8) img0_buf.pop();
     img0_buf.push(img_msg);
     m_buf.unlock();
 }
@@ -42,38 +44,25 @@ void img1_callback(const sensor_msgs::msg::Image::SharedPtr img_msg)
 {
     m_buf.lock();
     // std::cout << "Right: " << img_msg->header.stamp.sec << "." << img_msg->header.stamp.nanosec << endl;
+    if (img1_buf.size() >= 8) img1_buf.pop();
     img1_buf.push(img_msg);
     m_buf.unlock();
 }
 
 
-// cv::Mat getImageFromMsg(const sensor_msgs::msg::Image::SharedPtr img_msg)
-cv::Mat getImageFromMsg(const sensor_msgs::msg::Image::ConstPtr &img_msg)
+cv::Mat getImageFromMsg(const sensor_msgs::msg::Image::ConstSharedPtr &m)
 {
-    cv_bridge::CvImageConstPtr ptr;
-    if (img_msg->encoding == "8UC1")
-    {
-        sensor_msgs::msg::Image img;
-        img.header = img_msg->header;
-        img.height = img_msg->height;
-        img.width = img_msg->width;
-        img.is_bigendian = img_msg->is_bigendian;
-        img.step = img_msg->step;
-        img.data = img_msg->data;
-        img.encoding = "mono8";
-        ptr = cv_bridge::toCvCopy(img, sensor_msgs::image_encodings::MONO8);
-    }
-    else
-        ptr = cv_bridge::toCvCopy(img_msg, sensor_msgs::image_encodings::MONO8);
-
-    cv::Mat img = ptr->image.clone();
-    return img;
+    if ((m->encoding != "mono8" && m->encoding != "8UC1") || m->width != (unsigned)COL ||
+        m->height != (unsigned)ROW || m->step < m->width || m->data.size() < size_t(m->step)*m->height)
+        return {};
+    return cv::Mat(m->height, m->width, CV_8UC1, const_cast<uint8_t*>(m->data.data()), m->step).clone();
 }
 
 // extract images with same timestamp from two topics
 void sync_process()
 {
-    while(1)
+    double last_image = -1.0;
+    while(rclcpp::ok())
     {
         if(STEREO)
         {
@@ -113,8 +102,11 @@ void sync_process()
                 }
             }
             m_buf.unlock();
-            if(!image0.empty())
+            if(!image0.empty() && !image1.empty() && time > last_image)
+            {
+                last_image = time;
                 estimator.inputImage(time, image0, image1);
+            }
         }
         else
         {
@@ -145,6 +137,10 @@ void imu_callback(const sensor_msgs::msg::Imu::SharedPtr imu_msg)
     // std::cout << "IMU cb" << std::endl;
 
     double t = imu_msg->header.stamp.sec + imu_msg->header.stamp.nanosec * (1e-9);
+    // The device clock may repeat or step back during USB startup.
+    static double last_imu = -1.0;
+    if (t <= last_imu) return;
+    last_imu = t;
     double dx = imu_msg->linear_acceleration.x;
     double dy = imu_msg->linear_acceleration.y;
     double dz = imu_msg->linear_acceleration.z;
@@ -243,7 +239,9 @@ int main(int argc, char **argv)
 	auto n = rclcpp::Node::make_shared("vins_estimator");
     // ros::console::set_logger_level(ROSCONSOLE_DEFAULT_NAME, ros::console::levels::Info);
 
-    if(argc != 2)
+    auto args = rclcpp::remove_ros_arguments(argc, argv);
+    cv::setNumThreads(2);
+    if(args.size() != 2)
     {
         printf("please intput: rosrun vins vins_node [config file] \n"
                "for example: rosrun vins vins_node "
@@ -251,8 +249,8 @@ int main(int argc, char **argv)
         return 1;
     }
 
-    string config_file = argv[1];
-    printf("config_file: %s\n", argv[1]);
+    string config_file = args[1];
+    printf("config_file: %s\n", config_file.c_str());
 
     readParameters(config_file);
     estimator.setParameter();
@@ -269,23 +267,23 @@ int main(int argc, char **argv)
     rclcpp::Subscription<sensor_msgs::msg::Imu>::SharedPtr sub_imu = NULL;
     if(USE_IMU)
     {
-        sub_imu = n->create_subscription<sensor_msgs::msg::Imu>(IMU_TOPIC, rclcpp::QoS(rclcpp::KeepLast(2000)), imu_callback);
+        sub_imu = n->create_subscription<sensor_msgs::msg::Imu>(IMU_TOPIC, rclcpp::SensorDataQoS().keep_last(500), imu_callback);
     }
-    auto sub_feature = n->create_subscription<sensor_msgs::msg::PointCloud>("/feature_tracker/feature", rclcpp::QoS(rclcpp::KeepLast(2000)), feature_callback);
-    auto sub_img0 = n->create_subscription<sensor_msgs::msg::Image>(IMAGE0_TOPIC, rclcpp::QoS(rclcpp::KeepLast(100)), img0_callback);
+    auto sub_img0 = n->create_subscription<sensor_msgs::msg::Image>(IMAGE0_TOPIC, rclcpp::SensorDataQoS().keep_last(10), img0_callback);
     
     rclcpp::Subscription<sensor_msgs::msg::Image>::SharedPtr sub_img1 = NULL;
     if(STEREO)
     {
-        sub_img1 = n->create_subscription<sensor_msgs::msg::Image>(IMAGE1_TOPIC, rclcpp::QoS(rclcpp::KeepLast(100)), img1_callback);
+        sub_img1 = n->create_subscription<sensor_msgs::msg::Image>(IMAGE1_TOPIC, rclcpp::SensorDataQoS().keep_last(10), img1_callback);
     }
     
-    auto sub_restart = n->create_subscription<std_msgs::msg::Bool>("/vins_restart", rclcpp::QoS(rclcpp::KeepLast(100)), restart_callback);
-    auto sub_imu_switch = n->create_subscription<std_msgs::msg::Bool>("/vins_imu_switch", rclcpp::QoS(rclcpp::KeepLast(100)), imu_switch_callback);
-    auto sub_cam_switch = n->create_subscription<std_msgs::msg::Bool>("/vins_cam_switch", rclcpp::QoS(rclcpp::KeepLast(100)), cam_switch_callback);
 
     std::thread sync_thread{sync_process};
     rclcpp::spin(n);
+    if (rclcpp::ok()) rclcpp::shutdown();
+    sync_thread.join();
+    if (estimator.processThread.joinable()) estimator.processThread.join();
+    releasePublishers();
 
     return 0;
 }
