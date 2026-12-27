@@ -111,14 +111,15 @@ map<int, vector<pair<int, Eigen::Matrix<double, 7, 1>>>> FeatureTracker::trackIm
     row = cur_img.rows;
     col = cur_img.cols;
     cv::Mat rightImg = _img1;
-    /*
+    if (oakRectified && !rightImg.empty())
     {
-        cv::Ptr<cv::CLAHE> clahe = cv::createCLAHE(3.0, cv::Size(8, 8));
-        clahe->apply(cur_img, cur_img);
-        if(!rightImg.empty())
-            clahe->apply(rightImg, rightImg);
+        if (!equalizer) equalizer = cv::createCLAHE(3., cv::Size(8, 8));
+        cv::Mat left, right;
+        equalizer->apply(cur_img, left);
+        equalizer->apply(rightImg, right);
+        cur_img = left;
+        rightImg = right;
     }
-    */
     cur_pts.clear();
 
     if (prev_pts.size() > 0)
@@ -420,6 +421,18 @@ map<int, vector<pair<int, Eigen::Matrix<double, 7, 1>>>> FeatureTracker::trackIm
                 // printf("gpu left right optical flow cost %fms\n",t_og1.toc());
             }
 #endif
+            // The rover's rectified OAK pair has horizontal, positive disparity.
+            if (oakRectified)
+            {
+                for (size_t j = 0; j < status.size(); ++j)
+                {
+                    if (!status[j]) continue;
+                    const auto d = cur_pts[j] - cur_right_pts[j];
+                    if (!std::isfinite(d.x) || !std::isfinite(d.y) ||
+                        d.x < 1. || d.x > 180. || std::abs(d.y) > 1.5)
+                        status[j] = 0;
+                }
+            }
             ids_right = ids;
             reduceVector(cur_right_pts, status);
             reduceVector(ids_right, status);

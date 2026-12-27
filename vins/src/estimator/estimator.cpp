@@ -9,6 +9,7 @@
 
 #include "estimator.h"
 #include "../utility/visualization.h"
+#include <cstring>
 
 Estimator::Estimator(): f_manager{Rs}
 {
@@ -24,6 +25,7 @@ Estimator::~Estimator()
         processThread.join();
         printf("join thread \n");
     }
+    clearState();
 }
 
 void Estimator::clearState()
@@ -75,9 +77,8 @@ void Estimator::clearState()
     frame_count = 0;
     solver_flag = INITIAL;
     initial_timestamp = 0;
-    if (STEREO && USE_IMU)
-        for (auto &entry : all_image_frame)
-            delete entry.second.pre_integration;
+    for (auto &entry : all_image_frame)
+        delete entry.second.pre_integration;
     all_image_frame.clear();
 
     if (tmp_pre_integration != nullptr)
@@ -151,6 +152,7 @@ void Estimator::changeSensorType(int use_imu, int use_stereo)
                 if (last_marginalization_info != nullptr)
                     delete last_marginalization_info;
 
+                delete tmp_pre_integration;
                 tmp_pre_integration = nullptr;
                 last_marginalization_info = nullptr;
                 last_marginalization_parameter_blocks.clear();
@@ -215,14 +217,24 @@ void Estimator::inputImage(double t, const cv::Mat &_img, const cv::Mat &_img1)
 
 void Estimator::inputIMU(double t, const Vector3d &linearAcceleration, const Vector3d &angularVelocity)
 {
-    if (roverGuard && (!std::isfinite(t) || !linearAcceleration.allFinite() ||
+    if (roverGuard && (!(t > 0.) || !std::isfinite(t) || !linearAcceleration.allFinite() ||
                        !angularVelocity.allFinite() || linearAcceleration.norm() > 30. ||
                        angularVelocity.norm() > 8.))
     {
         // Reject spikes before propagating even a single velocity sample.
         // Repeated invalid samples during warm-up must not cause a reset loop.
         std::lock_guard<std::mutex> lock(mBuf);
-        if (lastImuTime >= 0) requestReset("invalid_imu");
+        if (lastImuTime >= 0)
+        {
+            // A simultaneous visual reset keeps its own reason and time, but
+            // must not carry a motion prior through an IMU fault.
+            imuFault.store(true);
+            if (!resetReason.load())
+            {
+                if (std::isfinite(t) && t > lastImuTime) lastImuTime = t;
+                requestReset("invalid_imu");
+            }
+        }
         return;
     }
     {
@@ -232,6 +244,8 @@ void Estimator::inputIMU(double t, const Vector3d &linearAcceleration, const Vec
             if (resetReason.load()) return;
             if (lastImuTime >= 0 && (t <= lastImuTime || t - lastImuTime > .08))
             {
+                lastImuTime = std::max(t, lastImuTime);
+                imuFault.store(true);
                 requestReset("imu_gap");
                 return;
             }
@@ -247,6 +261,8 @@ void Estimator::inputIMU(double t, const Vector3d &linearAcceleration, const Vec
         gyrBuf.push(make_pair(t, angularVelocity));
     }
     std::lock_guard<std::mutex> lock(mPropagate);
+    if (roverGuard && optimizedTime >= 0 && t - optimizedTime > 1.)
+        requestReset("visual_timeout");
     if (!predictorReady || resetReason.load() || t <= latest_time)
         return;  // updateLatestStates may already have integrated this sample.
     if (roverGuard && t - optimizedTime > .25)
@@ -254,7 +270,6 @@ void Estimator::inputIMU(double t, const Vector3d &linearAcceleration, const Vec
         // A USB burst can deliver a long run of IMUs just before the delayed
         // stereo pair. Suspend extrapolation, but let a contiguous backend
         // window catch up without resetting the visual origin.
-        if (t - optimizedTime > 1.) requestReset("visual_timeout");
         return;
     }
     fastPredictIMU(t, linearAcceleration, angularVelocity);
@@ -369,12 +384,11 @@ void Estimator::processMeasurements()
             }
             if (resetReason.load()) continue;
             std::unique_lock<std::mutex> buffer(mBuf);
-            if (roverGuard && !initFirstPoseFlag &&
-                (!haveStationaryWindow(curTime) || feature.second.size() < 15))
+            if (roverGuard && !initFirstPoseFlag && !readyToStart(curTime, feature.second))
             {
                 featureBuf.pop();
                 buffer.unlock();
-                reportHealth(curTime, "waiting", "stationary_window");
+                reportHealth(curTime, "waiting", startFrames < 3 ? "stereo_window" : "stationary_window");
                 continue;
             }
             if (roverGuard && prevTime >= 0 &&
@@ -391,7 +405,7 @@ void Estimator::processMeasurements()
             }
             featureBuf.pop();
             buffer.unlock();
-            if (roverGuard && solver_flag == INITIAL)
+            if (roverGuard && solver_flag == INITIAL && !motionBootstrap)
             {
                 for (size_t i = 0; i < gyrVector.size(); ++i)
                     if (gyrVector[i].second.norm() > .08 ||
@@ -404,7 +418,10 @@ void Estimator::processMeasurements()
             if(USE_IMU)
             {
                 if(!initFirstPoseFlag)
+                {
                     initFirstIMUPose(accVector);
+                    if (motionBootstrap) Bgs[0] = priorGyroBias;
+                }
                 for(size_t i = 0; i < accVector.size(); i++)
                 {
                     double dt;
@@ -431,9 +448,10 @@ void Estimator::processMeasurements()
                     stale = lastImuTime - curTime > .25;
                 }
                 const bool ready = publishable() && !stale;
+                if (ready) rememberGravity(curTime);
                 reportHealth(curTime, ready ? "tracking" : "waiting",
                              stale ? "catching_up" : weakFrames ? "weak_tracks" :
-                             (ready ? "ok" : "validating"));
+                             (ready ? "ok" : motionBootstrap ? "motion_validating" : "validating"));
                 if (!ready) continue;
             }
 
@@ -568,6 +586,7 @@ void Estimator::processImage(const map<int, vector<pair<int, Eigen::Matrix<doubl
     Headers[frame_count] = header;
     if (roverGuard)
     {
+        updateStillness(image);
         stereoMatches = 0;
         for (const auto &point : image)
             if (point.second.size() == 2) ++stereoMatches;
@@ -636,7 +655,16 @@ void Estimator::processImage(const map<int, vector<pair<int, Eigen::Matrix<doubl
         // stereo + IMU initilization
         if(STEREO && USE_IMU)
         {
-            f_manager.initFramePoseByPnP(frame_count, Ps, Rs, tic, ric);
+            if (motionBootstrap)
+            {
+                if (!checkMotionSeed())
+                {
+                    requestReset("motion_seed");
+                    return;
+                }
+            }
+            else
+                f_manager.initFramePoseByPnP(frame_count, Ps, Rs, tic, ric);
             f_manager.triangulate(frame_count, Ps, Rs, tic, ric);
             if (frame_count == WINDOW_SIZE)
             {
@@ -649,6 +677,14 @@ void Estimator::processImage(const map<int, vector<pair<int, Eigen::Matrix<doubl
                     i++;
                 }
                 solveGyroscopeBias(all_image_frame, Bgs);
+                if (motionBootstrap && (Bgs[0] - priorGyroBias).norm() > .035)
+                {
+                    requestReset("motion_bias");
+                    return;
+                }
+                if (roverGuard && gyroReferenceValid && Bgs[0].allFinite() &&
+                    (Bgs[0] - gyroReference).norm() < .035)
+                    for (auto &bias : Bgs) bias = gyroReference;
                 if (roverGuard && (!Bgs[0].allFinite() || Bgs[0].norm() > .08))
                 {
                     requestReset("initial_gyro_bias");
@@ -664,6 +700,14 @@ void Estimator::processImage(const map<int, vector<pair<int, Eigen::Matrix<doubl
                     pre_integrations[i]->repropagate(Vector3d::Zero(), Bgs[i]);
                 }
                 optimization();
+                if (resetReason.load()) return;
+                if (roverGuard)
+                {
+                    set<int> outliers;
+                    outliersRejection(outliers);
+                    f_manager.removeOutlier(outliers);
+                    rejectedTracks = static_cast<int>(outliers.size());
+                }
                 if (!validateSolution()) return;
                 updateLatestStates();
                 solver_flag = NON_LINEAR;
@@ -1135,51 +1179,49 @@ void Estimator::requestReset(const char *reason)
 void Estimator::resetBackend()
 {
     const char *reason = resetReason.load();
-    ROS_WARN("VIO reset %d (%s). Waiting for a stationary stereo window.", epoch + 1, reason);
-    reportHealth(curTime, "reset", reason);
     std::lock_guard<std::mutex> tracker(mTracker);
     std::lock_guard<std::mutex> propagate(mPropagate);
     std::lock_guard<std::mutex> buffer(mBuf);
+    // A failed candidate has never been published. Retrying its private
+    // initialization must not create another discontinuity for consumers.
+    const bool retry = stableFrames < 8 && !imuFault.load() &&
+        (!std::strcmp(reason, "insufficient_start_tracks") ||
+         !std::strcmp(reason, "moving_at_start") ||
+         !std::strcmp(reason, "motion_seed") ||
+         !std::strcmp(reason, "motion_bias") ||
+         !std::strcmp(reason, "motion_consistency"));
+    if (!(retry || !std::strcmp(reason, "lost_tracks")) || !haveMotionPrior(curTime))
+        priorTime = -1;
+    if (!retry)
+        ROS_WARN("VIO reset %d (%s), waiting for a validated stereo window", epoch + 1, reason);
+    reportHealth(healthTime(), retry ? "waiting" : "reset", reason);
+    imuFault.store(false);
     predictorReady = false;
-    optimizedTime = acceptedTime = lastImuTime = -1;
-    stableFrames = weakFrames = stereoMatches = rejectedTracks = 0;
+    optimizedTime = acceptedTime = heldSince = -1;
+    if (priorTime < 0) lastImuTime = -1;
+    motionBootstrap = false;
+    stableFrames = weakFrames = stereoMatches = rejectedTracks = currentInliers = 0;
+    if (priorTime < 0) gyroReferenceValid = false;
+    startFrames = recoveryFrames = quietFrames = 0;
+    previousStartTracks.clear();
     reprojectionPx = 0;
     clearState();
     f_manager.last_track_num = 0;
     FeatureTracker fresh{};
     fresh.m_camera.swap(featureTracker.m_camera);
     fresh.stereo_cam = featureTracker.stereo_cam;
+    fresh.oakRectified = featureTracker.oakRectified;
+    fresh.equalizer = featureTracker.equalizer;
     featureTracker = std::move(fresh);
     key_poses.clear();
     path.poses.clear();
-    ++epoch;
-    VINS_RESULT_PATH = OUTPUT_FOLDER + "/vio_reset_" + std::to_string(epoch) + ".csv";
+    if (!retry)
+    {
+        ++epoch;
+        VINS_RESULT_PATH = OUTPUT_FOLDER + "/vio_reset_" + std::to_string(epoch) + ".csv";
+    }
     setParameter();
     resetReason.store(nullptr);
-}
-
-// Caller holds mBuf. Keep only a short contiguous, quiet interval for gravity.
-bool Estimator::haveStationaryWindow(double t)
-{
-    while (!accBuf.empty() && accBuf.front().first < t - 0.8)
-    {
-        accBuf.pop();
-        gyrBuf.pop();
-    }
-    if (accBuf.empty() || t - accBuf.front().first < 0.6)
-        return false;
-    auto a = accBuf;
-    auto w = gyrBuf;
-    int count = 0;
-    while (!a.empty() && a.front().first <= t)
-    {
-        if (fabs(a.front().second.norm() - g.norm()) > 0.8 || w.front().second.norm() > 0.08)
-            return false;
-        ++count;
-        a.pop();
-        w.pop();
-    }
-    return count >= 40;
 }
 
 bool Estimator::failureDetection()
@@ -1193,7 +1235,11 @@ bool Estimator::failureDetection()
         reason = "imu_bias";
     else if (Vs[i].norm() > 2.)
         reason = "speed";
-    else if (stableFrames < 8 && (Vs[i].norm() > .12 || Ps[i].norm() > .10))
+    else if (quietFrames >= 3 && Vs[i].norm() > .06)
+        reason = motionBootstrap ? "motion_consistency" : "stationary_mismatch";
+    else if (motionBootstrap && !motionStateValid())
+        reason = "motion_consistency";
+    else if (!motionBootstrap && stableFrames < 8 && (Vs[i].norm() > .12 || Ps[i].norm() > .10))
         reason = "unstable_start";
     else if (acceptedTime >= 0)
     {
@@ -1214,26 +1260,98 @@ bool Estimator::validateSolution()
         return true;
     if (failureDetection())
         return false;
-    // Use the same normalized focal length and 3 px limit as outlier rejection.
-    // A single corrupt solve must not seed the published IMU prediction.
-    if (!std::isfinite(reprojectionPx) || reprojectionPx > 3. ||
-        f_manager.last_track_num < 10 || stereoMatches < 6 ||
-        rejectedTracks > f_manager.last_track_num / 2)
+    // The window may still contain old landmarks even after all *current*
+    // constraints disappeared. Only release an actually constrained pose.
+    const int i = WINDOW_SIZE;
+    const double t = Headers[i];
+    // Compare the new solve to IMU increments in world coordinates. A single
+    // optimizer jump can retain many inliers and stay below the hard speed
+    // ceiling. Pause it before either odometry stream sees that state.
+    bool inconsistent = false;
+    const auto *imu = pre_integrations[i];
+    if (stableFrames >= 8 && !weakFrames && imu && acceptedTime >= 0.)
     {
-        if (stableFrames < 8) stableFrames = 0;
-        if (++weakFrames >= 3)
+        const double elapsed = t - acceptedTime;
+        if (elapsed > 0. && std::abs(imu->sum_dt - elapsed) < .005)
         {
-            requestReset("lost_tracks");
-            return false;
+            const Vector3d predictedV = lastVelocity + last_R * imu->delta_v - g * elapsed;
+            const Vector3d predictedP = last_P + elapsed * lastVelocity +
+                last_R * imu->delta_p - .5 * elapsed * elapsed * g;
+            // Allow increasing uncertainty with the IMU integration interval.
+            inconsistent = !predictedV.allFinite() || !predictedP.allFinite() ||
+                (Vs[i] - predictedV).norm() > .12 + .2 * elapsed ||
+                (Ps[i] - predictedP).norm() > .025 + .05 * elapsed;
         }
     }
-    else
+    if (weakFrames)
     {
-        weakFrames = 0;
-        if (stableFrames < 8 && ++stableFrames == 8)
-            ROS_INFO("VIO epoch %d validated, enabling odometry", epoch);
+        // The previous candidate is untrusted. Check the displacement
+        // across the gap from the last published pose instead.
+        const double elapsed = t - heldSince;
+        const Vector3d expected = heldPosition + .5 * elapsed * (heldVelocity + Vs[i]);
+        inconsistent = (Ps[i] - expected).norm() > .025 + .4 * elapsed * elapsed;
     }
-    acceptedTime = Headers[WINDOW_SIZE];
+    const bool weak = inconsistent || !std::isfinite(reprojectionPx) || reprojectionPx > 3. ||
+        f_manager.last_track_num < 10 || stereoMatches < 6 || currentInliers < 6 ||
+        rejectedTracks > f_manager.last_track_num / 2;
+    // Enforce the deadline before a returning frame can clear weakFrames.
+    if (weakFrames && t - heldSince > .6)
+    {
+        requestReset("lost_tracks");
+        return false;
+    }
+    if (motionBootstrap && !weak &&
+        (currentInliers < 12 || stereoMatches < 12 || reprojectionPx > 2.))
+    {
+        // The private candidate still has enough current constraints to
+        // optimize. Require eight fresh clean solves, never publish it yet.
+        stableFrames = 0;
+    }
+    else if (weak)
+    {
+        if (stableFrames < 8)
+        {
+            requestReset("insufficient_start_tracks");
+            return false;
+        }
+        if (!weakFrames)
+        {
+            heldSince = acceptedTime;
+            heldPosition = last_P;
+            heldVelocity = lastVelocity;
+        }
+        ++weakFrames;
+        recoveryFrames = 0;
+    }
+    else if (weakFrames)
+    {
+        // A one-frame outlier needs no new world origin. Longer weak runs
+        // must regain several inlier-supported solves before publishing.
+        if (weakFrames == 1 || ++recoveryFrames >= 3)
+        {
+            const double dt = t - heldSince;
+            if ((Ps[i] - heldPosition - dt * heldVelocity).norm() > .05 + .6 * dt * dt)
+            {
+                requestReset("lost_tracks");
+                return false;
+            }
+            weakFrames = recoveryFrames = 0;
+            heldSince = -1;
+        }
+    }
+    else if (stableFrames < 8 && ++stableFrames == 8)
+    {
+        ROS_INFO("VIO epoch %d validated (%s), enabling odometry", epoch,
+                 motionBootstrap ? "stereo motion" : "stationary");
+        motionBootstrap = false;
+    }
+    if (weakFrames >= 3 && currentInliers < 3 && stereoMatches < 3)
+    {
+        requestReset("lost_tracks");
+        return false;
+    }
+    acceptedTime = t;
+    lastVelocity = Vs[i];
     last_P = Ps[WINDOW_SIZE];
     last_R = Rs[WINDOW_SIZE];
     return true;
@@ -1244,12 +1362,13 @@ void Estimator::optimization()
     TicToc t_whole, t_prepare;
     vector2double();
 
-    ceres::Problem problem;
-    ceres::LossFunction *loss_function;
-    //loss_function = NULL;
-    loss_function = new ceres::HuberLoss(1.0);
-    //loss_function = new ceres::CauchyLoss(1.0 / FOCAL_LENGTH);
-    //ceres::LossFunction* loss_function = new ceres::HuberLoss(1.0);
+    // A fully obscured image may add no visual residuals at all. Ceres only
+    // takes ownership of loss objects that are actually attached to blocks.
+    ceres::HuberLoss loss(1.);
+    ceres::Problem::Options problemOptions;
+    problemOptions.loss_function_ownership = ceres::DO_NOT_TAKE_OWNERSHIP;
+    ceres::Problem problem(problemOptions);
+    auto *loss_function = &loss;
     for (int i = 0; i < frame_count + 1; i++)
     {
         ceres::LocalParameterization *local_parameterization = new PoseLocalParameterization();
@@ -1298,6 +1417,8 @@ void Estimator::optimization()
             problem.AddResidualBlock(imu_factor, NULL, para_Pose[i], para_SpeedBias[i], para_Pose[j], para_SpeedBias[j]);
         }
     }
+
+    if (roverGuard) addRoverPriors(problem);
 
     int f_m_cnt = 0;
     int feature_index = -1;
@@ -1629,8 +1750,8 @@ void Estimator::slideWindow()
             {
                 map<double, ImageFrame>::iterator it_0;
                 it_0 = all_image_frame.find(t_0);
-                delete it_0->second.pre_integration;
-                it_0->second.pre_integration = nullptr;
+                for (auto it = all_image_frame.begin(); it != it_0; ++it)
+                    delete it->second.pre_integration;
                 all_image_frame.erase(all_image_frame.begin(), it_0);
             }
             slideWindowOld();
@@ -1757,6 +1878,8 @@ double Estimator::reprojectionError(Matrix3d &Ri, Vector3d &Pi, Matrix3d &rici, 
 {
     Vector3d pts_w = Ri * (rici * (depth * uvi) + tici) + Pi;
     Vector3d pts_cj = ricj.transpose() * (Rj.transpose() * (pts_w - Pj) - ticj);
+    if (roverGuard && (!(depth > 0.) || !(pts_cj.z() > 0.) || !pts_cj.allFinite()))
+        return std::numeric_limits<double>::infinity();
     Vector2d residual = (pts_cj / pts_cj.z()).head<2>() - uvj.head<2>();
     double rx = residual.x();
     double ry = residual.y();
@@ -1765,61 +1888,49 @@ double Estimator::reprojectionError(Matrix3d &Ri, Vector3d &Pi, Matrix3d &rici, 
 
 void Estimator::outliersRejection(set<int> &removeIndex)
 {
-    //return;
-    int feature_index = -1;
+    currentInliers = 0;
     double totalError = 0;
     int measurements = 0;
-    for (auto &it_per_id : f_manager.feature)
+    for (auto &track : f_manager.feature)
     {
+        track.used_num = track.feature_per_frame.size();
+        if (track.used_num < 4) continue;
+
         double err = 0;
         int errCnt = 0;
-        it_per_id.used_num = it_per_id.feature_per_frame.size();
-        if (it_per_id.used_num < 4)
-            continue;
-        feature_index ++;
-        int imu_i = it_per_id.start_frame, imu_j = imu_i - 1;
-        Vector3d pts_i = it_per_id.feature_per_frame[0].point;
-        double depth = it_per_id.estimated_depth;
-        for (auto &it_per_frame : it_per_id.feature_per_frame)
+        bool supportsCurrent = false;
+        const int first = track.start_frame;
+        const double depth = track.estimated_depth;
+        Vector3d &origin = track.feature_per_frame.front().point;
+        for (int k = 0; k < track.used_num; ++k)
         {
-            imu_j++;
-            if (imu_i != imu_j)
+            const int j = first + k;
+            auto &frame = track.feature_per_frame[k];
+            const auto measure = [&](int camera, Vector3d &observation) {
+                const double error = reprojectionError(Rs[first], Ps[first], ric[0], tic[0],
+                    Rs[j], Ps[j], ric[camera], tic[camera], depth, origin, observation);
+                err += error;
+                ++errCnt;
+                return error * FOCAL_LENGTH;
+            };
+            const double left = k ? measure(0, frame.point) : 0.;
+            const bool stereo = STEREO && frame.is_stereo;
+            const double right = stereo ? measure(1, frame.pointRight) : 0.;
+            if (j == WINDOW_SIZE)
             {
-                Vector3d pts_j = it_per_frame.point;             
-                double tmp_error = reprojectionError(Rs[imu_i], Ps[imu_i], ric[0], tic[0], 
-                                                    Rs[imu_j], Ps[imu_j], ric[0], tic[0],
-                                                    depth, pts_i, pts_j);
-                err += tmp_error;
-                errCnt++;
-                //printf("tmp_error %f\n", FOCAL_LENGTH / 1.5 * tmp_error);
-            }
-            // need to rewrite projecton factor.........
-            if(STEREO && it_per_frame.is_stereo)
-            {
-                
-                Vector3d pts_j_right = it_per_frame.pointRight;
-                if(imu_i != imu_j)
-                {            
-                    double tmp_error = reprojectionError(Rs[imu_i], Ps[imu_i], ric[0], tic[0], 
-                                                        Rs[imu_j], Ps[imu_j], ric[1], tic[1],
-                                                        depth, pts_i, pts_j_right);
-                    err += tmp_error;
-                    errCnt++;
-                    //printf("tmp_error %f\n", FOCAL_LENGTH / 1.5 * tmp_error);
-                }
-                else
-                {
-                    double tmp_error = reprojectionError(Rs[imu_i], Ps[imu_i], ric[0], tic[0], 
-                                                        Rs[imu_j], Ps[imu_j], ric[1], tic[1],
-                                                        depth, pts_i, pts_j_right);
-                    err += tmp_error;
-                    errCnt++;
-                    //printf("tmp_error %f\n", FOCAL_LENGTH / 1.5 * tmp_error);
-                }       
+                // Validate every available current projection independently.
+                // A moving bootstrap needs metric inliers. A locked window
+                // can also use left-only tracks with existing metric depth,
+                // provided the frame still passes the separate stereo gate.
+                const double limit = motionBootstrap ? 2. : 3.;
+                supportsCurrent = (!motionBootstrap || stereo) &&
+                                  left <= limit && right <= limit;
             }
         }
         if (!std::isfinite(err) || !errCnt || err * FOCAL_LENGTH > 3 * errCnt)
-            removeIndex.insert(it_per_id.feature_id);
+            removeIndex.insert(track.feature_id);
+        else if (supportsCurrent)
+            ++currentInliers;
         if (std::isfinite(err))
         {
             totalError += err;

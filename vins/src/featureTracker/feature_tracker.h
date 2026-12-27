@@ -95,6 +95,8 @@ public:
     double cur_time;
     double prev_time;
     bool stereo_cam;
+    bool oakRectified = false;
+    cv::Ptr<cv::CLAHE> equalizer;
     int n_id;
     bool hasPrediction;
 };

@@ -255,6 +255,9 @@ int main(int argc, char **argv)
     readParameters(config_file);
     estimator.roverGuard = n->declare_parameter<bool>("rover_guard", false)
                            && STEREO && USE_IMU && MULTIPLE_THREAD;
+    estimator.allowMotionRecovery = n->declare_parameter<bool>("rover_motion_recovery", true);
+    estimator.featureTracker.oakRectified = n->declare_parameter<bool>("oak_rectified", false)
+                                            && estimator.roverGuard && COL == 640 && ROW == 400;
     registerPub(n);
     estimator.setParameter();
 

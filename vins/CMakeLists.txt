@@ -48,6 +48,7 @@ install(PROGRAMS
 add_library(vins_lib
     src/estimator/parameters.cpp
     src/estimator/estimator.cpp
+    src/estimator/rover_recovery.cpp
     src/estimator/feature_manager.cpp
     src/factor/pose_local_parameterization.cpp
     src/factor/projectionTwoFrameOneCamFactor.cpp

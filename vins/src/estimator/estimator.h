@@ -108,10 +108,34 @@ class Estimator
     int stereoMatches = 0;
     int rejectedTracks = 0;
     int weakFrames = 0;
+    int currentInliers = 0;
+    int recoveryFrames = 0;
+    int startFrames = 0;
+    std::set<int> previousStartTracks;
+    // Keep only gravity and gyro-bias priors across a visual restart. Position
+    // and velocity must be estimated from the new metric stereo window.
+    bool motionBootstrap = false;
+    bool allowMotionRecovery = true;
+    std::atomic<bool> imuFault{false};
+    double priorTime = -1;
+    int quietFrames = 0;
+    bool gyroReferenceValid = false;
+    Vector3d gyroReference = Vector3d::Zero();
+    void addRoverPriors(ceres::Problem &problem);
+    void updateStillness(const map<int, vector<pair<int, Eigen::Matrix<double, 7, 1>>>> &image);
+    double healthTime() const;
+    Eigen::Vector3d priorGravity = Eigen::Vector3d::Zero();
+    Eigen::Vector3d priorGyroBias = Eigen::Vector3d::Zero();
+    double heldSince = -1;
+    Eigen::Vector3d heldPosition, heldVelocity, lastVelocity;
     double reprojectionPx = 0;
     double acceptedTime = -1;
     double lastImuTime = -1;      // protected by mBuf
-    bool haveStationaryWindow(double t);
+    bool readyToStart(double t, const map<int, vector<pair<int, Eigen::Matrix<double, 7, 1>>>> &image);
+    bool haveMotionPrior(double t) const;
+    bool checkMotionSeed();
+    bool motionStateValid() const;
+    void rememberGravity(double t);
     void resetBackend();
     void reportHealth(double t, const char *state, const char *reason);
     void requestReset(const char *reason);

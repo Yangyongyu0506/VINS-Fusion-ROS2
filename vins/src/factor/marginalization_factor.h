@@ -38,7 +38,7 @@ struct ResidualBlockInfo
     std::vector<double *> parameter_blocks;
     std::vector<int> drop_set;
 
-    double **raw_jacobians;
+    double **raw_jacobians = nullptr;
     std::vector<Eigen::Matrix<double, Eigen::Dynamic, Eigen::Dynamic, Eigen::RowMajor>> jacobians;
     Eigen::VectorXd residuals;
 

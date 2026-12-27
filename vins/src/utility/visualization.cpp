@@ -15,13 +15,15 @@
 static rclcpp::Publisher<std_msgs::msg::String>::SharedPtr pub_health;
 void Estimator::reportHealth(double t, const char *state, const char *reason)
 {
-    if (!pub_health || !rclcpp::ok()) return;
+    if (!pub_health || !rclcpp::ok() || !(t > 0.) || !std::isfinite(t)) return;
     const auto safe = [](double v) { return std::isfinite(v) ? v : -1.; };
     std::ostringstream s;
     s << std::setprecision(16) << "{\"stamp\":" << safe(t)
       << ",\"epoch\":" << epoch << ",\"state\":\"" << state
       << "\",\"reason\":\"" << reason << "\",\"tracked\":" << f_manager.last_track_num
       << ",\"stereo\":" << stereoMatches << ",\"rejected\":" << rejectedTracks
+      << ",\"current_inliers\":" << currentInliers
+      << ",\"motion_bootstrap\":" << (motionBootstrap ? "true" : "false")
       << ",\"mean_reprojection_px\":" << safe(reprojectionPx)
       << ",\"speed_m_s\":" << safe(Vs[WINDOW_SIZE].norm())
       << ",\"acc_bias\":" << safe(Bas[WINDOW_SIZE].norm())

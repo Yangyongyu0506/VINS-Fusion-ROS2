@@ -110,11 +110,10 @@ class FeatureManager
     void removeFront(int frame_count);
     void removeOutlier(set<int> &outlierIndex);
     list<FeaturePerId> feature;
-    int last_track_num;
+    int last_track_num = 0;
     double last_average_parallax;
     int new_feature_num;
-    int long_track_num;
-
+    int long_track_num = 0;
   private:
     double compensatedParallax2(const FeaturePerId &it_per_id, int frame_count);
     const Matrix3d *Rs;
