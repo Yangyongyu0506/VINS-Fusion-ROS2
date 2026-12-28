@@ -62,7 +62,13 @@ add_library(vins_lib
     src/initial/initial_aligment.cpp
     src/initial/initial_sfm.cpp
     src/initial/initial_ex_rotation.cpp
-    src/featureTracker/feature_tracker.cpp)
+    src/featureTracker/feature_tracker.cpp
+    src/featureTracker/rectified_stereo.cpp)
+# Vectorize the bounded row correlation on the Jetson even in the -O2 build.
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+  set_source_files_properties(src/featureTracker/rectified_stereo.cpp
+    PROPERTIES COMPILE_OPTIONS "$<$<CONFIG:Release>:-O3>")
+endif()
 target_link_libraries(vins_lib  ${OpenCV_LIBS} ${CERES_LIBRARIES})
 
 ament_target_dependencies(vins_lib rclcpp rcpputils std_msgs visualization_msgs geometry_msgs nav_msgs tf2 tf2_ros sensor_msgs camera_models)
@@ -75,6 +81,8 @@ if(BUILD_TESTING)
   find_package(ament_cmake_gtest REQUIRED)
   ament_add_gtest(test_vio_guard src/estimator/test_vio_guard.cpp)
   target_link_libraries(test_vio_guard vins_lib)
+  ament_add_gtest(test_rectified_stereo src/featureTracker/test_rectified_stereo.cpp)
+  target_link_libraries(test_rectified_stereo vins_lib)
 endif()
 
 install(TARGETS vins_node DESTINATION lib/${PROJECT_NAME})

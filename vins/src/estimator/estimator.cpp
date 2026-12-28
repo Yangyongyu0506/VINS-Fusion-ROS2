@@ -1163,9 +1163,16 @@ void Estimator::double2vector()
 
 }
 
+int Estimator::validationFrames() const
+{
+    // A moving restart has no measured zero velocity. Keep its first
+    // solutions private for two extra 12.5 Hz intervals to check braking.
+    return motionBootstrap && featureTracker.oakRectified ? 10 : 8;
+}
+
 bool Estimator::publishable() const
 {
-    return !roverGuard || (stableFrames >= 8 && !weakFrames && !resetReason.load());
+    return !roverGuard || (stableFrames >= validationFrames() && !weakFrames && !resetReason.load());
 }
 
 void Estimator::requestReset(const char *reason)
@@ -1184,7 +1191,7 @@ void Estimator::resetBackend()
     std::lock_guard<std::mutex> buffer(mBuf);
     // A failed candidate has never been published. Retrying its private
     // initialization must not create another discontinuity for consumers.
-    const bool retry = stableFrames < 8 && !imuFault.load() &&
+    const bool retry = stableFrames < validationFrames() && !imuFault.load() &&
         (!std::strcmp(reason, "insufficient_start_tracks") ||
          !std::strcmp(reason, "moving_at_start") ||
          !std::strcmp(reason, "motion_seed") ||
@@ -1224,6 +1231,16 @@ void Estimator::resetBackend()
     resetReason.store(nullptr);
 }
 
+// A short stop during a turn can leave a residual velocity while the
+// window catches up. Reuse the bounded weak-tracking pause if the last
+// published state was sound and the gyro still agrees with calibration.
+bool Estimator::pendingStop() const
+{
+    return featureTracker.oakRectified && stableFrames >= validationFrames() &&
+           quietFrames >= 3 && Vs[WINDOW_SIZE].norm() > .06 && Vs[WINDOW_SIZE].norm() <= .12 &&
+           (!gyroReferenceValid || (Bgs[WINDOW_SIZE] - gyroReference).norm() <= .010);
+}
+
 bool Estimator::failureDetection()
 {
     const int i = WINDOW_SIZE;
@@ -1235,11 +1252,15 @@ bool Estimator::failureDetection()
         reason = "imu_bias";
     else if (Vs[i].norm() > 2.)
         reason = "speed";
-    else if (quietFrames >= 3 && Vs[i].norm() > .06)
+    // A drifting gyro bias and persistent stationary image points are
+    // independent warnings. Do not wait for three frames if both disagree.
+    else if (Vs[i].norm() > .06 && !pendingStop() && (quietFrames >= 3 ||
+             (quietFrames && gyroReferenceValid && featureTracker.oakRectified &&
+              (Bgs[i] - gyroReference).norm() > .010)))
         reason = motionBootstrap ? "motion_consistency" : "stationary_mismatch";
     else if (motionBootstrap && !motionStateValid())
         reason = "motion_consistency";
-    else if (!motionBootstrap && stableFrames < 8 && (Vs[i].norm() > .12 || Ps[i].norm() > .10))
+    else if (!motionBootstrap && stableFrames < validationFrames() && (Vs[i].norm() > .12 || Ps[i].norm() > .10))
         reason = "unstable_start";
     else if (acceptedTime >= 0)
     {
@@ -1269,7 +1290,7 @@ bool Estimator::validateSolution()
     // ceiling. Pause it before either odometry stream sees that state.
     bool inconsistent = false;
     const auto *imu = pre_integrations[i];
-    if (stableFrames >= 8 && !weakFrames && imu && acceptedTime >= 0.)
+    if (stableFrames >= validationFrames() && !weakFrames && imu && acceptedTime >= 0.)
     {
         const double elapsed = t - acceptedTime;
         if (elapsed > 0. && std::abs(imu->sum_dt - elapsed) < .005)
@@ -1291,7 +1312,7 @@ bool Estimator::validateSolution()
         const Vector3d expected = heldPosition + .5 * elapsed * (heldVelocity + Vs[i]);
         inconsistent = (Ps[i] - expected).norm() > .025 + .4 * elapsed * elapsed;
     }
-    const bool weak = inconsistent || !std::isfinite(reprojectionPx) || reprojectionPx > 3. ||
+    const bool weak = inconsistent || pendingStop() || !std::isfinite(reprojectionPx) || reprojectionPx > 3. ||
         f_manager.last_track_num < 10 || stereoMatches < 6 || currentInliers < 6 ||
         rejectedTracks > f_manager.last_track_num / 2;
     // Enforce the deadline before a returning frame can clear weakFrames.
@@ -1304,12 +1325,12 @@ bool Estimator::validateSolution()
         (currentInliers < 12 || stereoMatches < 12 || reprojectionPx > 2.))
     {
         // The private candidate still has enough current constraints to
-        // optimize. Require eight fresh clean solves, never publish it yet.
+        // optimize. Restart the entire validation sequence before publishing.
         stableFrames = 0;
     }
     else if (weak)
     {
-        if (stableFrames < 8)
+        if (stableFrames < validationFrames())
         {
             requestReset("insufficient_start_tracks");
             return false;
@@ -1339,7 +1360,7 @@ bool Estimator::validateSolution()
             heldSince = -1;
         }
     }
-    else if (stableFrames < 8 && ++stableFrames == 8)
+    else if (stableFrames < validationFrames() && ++stableFrames == validationFrames())
     {
         ROS_INFO("VIO epoch %d validated (%s), enabling odometry", epoch,
                  motionBootstrap ? "stereo motion" : "stationary");
@@ -1947,6 +1968,9 @@ void Estimator::fastPredictIMU(double t, Eigen::Vector3d linear_acceleration, Ei
     Eigen::Vector3d un_acc_0 = latest_Q * (latest_acc_0 - latest_Ba) - g;
     Eigen::Vector3d un_gyr = 0.5 * (latest_gyr_0 + angular_velocity) - latest_Bg;
     latest_Q = latest_Q * Utility::deltaQ(un_gyr * dt);
+    // The small-angle increment is not unit length. Keep the high-rate
+    // orientation and gravity projection valid throughout a visual pause.
+    if (roverGuard) latest_Q.normalize();
     Eigen::Vector3d un_acc_1 = latest_Q * (linear_acceleration - latest_Ba) - g;
     Eigen::Vector3d un_acc = 0.5 * (un_acc_0 + un_acc_1);
     latest_P = latest_P + dt * latest_V + 0.5 * dt * dt * un_acc;

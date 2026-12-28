@@ -511,3 +511,259 @@ TEST_F(VioGuard, AcceptsImuSupportedAccelerationInRotatedWorld) {
     ASSERT_TRUE(e.validateSolution());
     EXPECT_TRUE(e.publishable());
 }
+
+namespace {
+using Observation = Eigen::Matrix<double, 7, 1>;
+
+void addPair(FeaturePerId &track, const Vector3d &point, const Vector3d &baseline)
+{
+    Observation image = Observation::Zero();
+    image.head<3>() = point / point.z();
+    track.feature_per_frame.emplace_back(image, 0.);
+    const Vector3d right = point - baseline;
+    image.head<3>() = right / right.z();
+    track.feature_per_frame.back().rightObservation(image);
+}
+
+// A turn followed by 0.2 m/s of forward travel, with fresh stereo in
+// the last two frames. The old optimized landmark depths are unusable.
+void makeTurnExit(Estimator &e, bool moving)
+{
+    const int i = WINDOW_SIZE;
+    e.featureTracker.oakRectified = true;
+    e.rememberGravity(9.);
+    e.motionBootstrap = true;
+    e.ric[0].setIdentity();
+    e.ric[1].setIdentity();
+    e.tic[0].setZero();
+    e.tic[1] = Vector3d(.075, 0., 0.);
+    e.Headers[i - 1] = 9.92;
+    const auto zero = Vector3d::Zero();
+    for (int k : {1, i}) {
+        e.pre_integrations[k] = new IntegrationBase(e.g, zero, zero, zero);
+        e.pre_integrations[k]->sum_dt = .08;
+    }
+    e.pre_integrations[1]->delta_q = Quaterniond(AngleAxisd(.05, Vector3d::UnitY()));
+    e.Vs[i] = e.Vs[i - 1] = Vector3d(.2, 0., 0.);
+    e.Ps[i] = .08 * e.Vs[i];
+    for (int k = 0; k < 42; ++k) {
+        const Vector3d p(.18 * (k%7 - 3), .17 * (k/7 - 2), 1.3 + .08 * (k%5));
+        e.f_manager.feature.emplace_back(k, i - 1);
+        auto &track = e.f_manager.feature.back();
+        track.estimated_depth = -1.;
+        addPair(track, p, e.tic[1]);
+        addPair(track, moving ? Vector3d(p - e.Ps[i]) : p, e.tic[1]);
+    }
+}
+}
+
+TEST_F(VioGuard, TurnExitRequiresRealTranslationOnBothCameras) {
+    makeTurnExit(e, true);
+    ASSERT_TRUE(e.motionStateValid());
+    ASSERT_TRUE(e.validateSolution());
+    EXPECT_FALSE(e.publishable());
+    EXPECT_EQ(e.stableFrames, 1);
+    e.quietFrames = 1;
+    EXPECT_FALSE(e.motionStateValid());
+    e.quietFrames = 0;
+    for (auto &track : e.f_manager.feature)
+        track.feature_per_frame.back().pointRight.x() += .04;
+    EXPECT_FALSE(e.motionStateValid());
+}
+
+TEST_F(VioGuard, TurnExitDoesNotTrustCoastingVelocityAtAStop) {
+    makeTurnExit(e, false);
+    EXPECT_FALSE(e.motionStateValid());
+    EXPECT_FALSE(e.validateSolution());
+    EXPECT_STREQ("motion_consistency", e.resetReason.load());
+    EXPECT_FALSE(e.publishable());
+}
+
+TEST_F(VioGuard, TurnExitRejectsStaleOrSparseGeometry) {
+    makeTurnExit(e, true);
+    e.pre_integrations[WINDOW_SIZE]->sum_dt = .16;
+    EXPECT_FALSE(e.motionStateValid());
+    e.pre_integrations[WINDOW_SIZE]->sum_dt = .08;
+    int n = 0;
+    for (auto &track : e.f_manager.feature)
+        if (++n > 11) track.feature_per_frame.back().is_stereo = false;
+    EXPECT_FALSE(e.motionStateValid());
+}
+
+TEST_F(VioGuard, MotionSeedCanReanchorToFreshStereoButStillChecksGyroAndRightImage) {
+    makeTurnExit(e, true);
+    e.frame_count = WINDOW_SIZE;
+    const Vector3d translation = e.Ps[WINDOW_SIZE];
+    e.Ps[WINDOW_SIZE].setZero();
+    e.featureTracker.oakRectified = false;
+    EXPECT_FALSE(e.checkMotionSeed());
+    e.featureTracker.oakRectified = true;
+    e.Rs[WINDOW_SIZE] = AngleAxisd(.08, Vector3d::UnitY()).toRotationMatrix();
+    EXPECT_FALSE(e.checkMotionSeed());
+    e.Rs[WINDOW_SIZE].setIdentity();
+    ASSERT_TRUE(e.checkMotionSeed());
+    EXPECT_NEAR((e.Ps[WINDOW_SIZE] - translation).norm(), 0., 1e-4);
+    for (auto &track : e.f_manager.feature)
+        track.feature_per_frame.back().pointRight.y() += .07;
+    EXPECT_FALSE(e.checkMotionSeed());
+}
+
+TEST_F(VioGuard, LastGyroSamplesBlockReleaseDuringBraking) {
+    makeTurnExit(e, true);
+    auto *latest = e.pre_integrations[WINDOW_SIZE];
+    latest->delta_q = Quaterniond(AngleAxisd(.04, Vector3d::UnitY()));
+    latest->gyr_buf.assign(16, Vector3d(0., .55, 0.));
+    e.stableFrames = 7;
+    ASSERT_TRUE(e.motionStateValid());
+    for (size_t n = 12; n < 16; ++n)
+        latest->gyr_buf[n].setZero();
+    EXPECT_FALSE(e.validateSolution());
+    EXPECT_STREQ("motion_consistency", e.resetReason.load());
+    EXPECT_FALSE(e.publishable());
+}
+
+TEST_F(VioGuard, TurnExitRejectsConcentratedMatches) {
+    makeTurnExit(e, true);
+    for (auto &track : e.f_manager.feature)
+        for (auto &frame : track.feature_per_frame) {
+            frame.point.y() *= .1;
+            frame.pointRight.y() *= .1;
+        }
+    EXPECT_FALSE(e.motionStateValid());
+}
+
+TEST_F(VioGuard, MotionSeedRejectsUnusableStereoDepth) {
+    makeTurnExit(e, true);
+    e.frame_count = WINDOW_SIZE;
+    for (auto &track : e.f_manager.feature)
+        track.feature_per_frame.front().pointRight = track.feature_per_frame.front().point;
+    EXPECT_FALSE(e.checkMotionSeed());
+}
+
+TEST_F(VioGuard, MovingOakRequiresTwoMoreCleanSolvesThanAColdStart) {
+    makeTurnExit(e, true);
+    const int i = WINDOW_SIZE;
+    for (int k = 0; k < 10; ++k) {
+        ASSERT_FALSE(e.publishable());
+        ASSERT_TRUE(e.validateSolution());
+        e.Ps[i - 1] = e.Ps[i];
+        e.Ps[i] += .08 * e.Vs[i];
+        e.Headers[i - 1] = e.Headers[i];
+        e.Headers[i] += .08;
+    }
+    EXPECT_TRUE(e.publishable());
+    EXPECT_FALSE(e.motionBootstrap);
+}
+
+TEST_F(VioGuard, RejectsStationaryDriftWithConflictingGyroBias) {
+    e.featureTracker.oakRectified = true;
+    validateStart();
+    e.gyroReferenceValid = true;
+    e.Bgs[WINDOW_SIZE].x() = .016;
+    e.Headers[WINDOW_SIZE] += .08;
+    e.Vs[WINDOW_SIZE].x() = .09;
+    e.quietFrames = 1;
+    EXPECT_FALSE(e.validateSolution());
+    EXPECT_STREQ("stationary_mismatch", e.resetReason.load());
+    EXPECT_FALSE(e.publishable());
+}
+
+TEST_F(VioGuard, SolverIntervalFlowDistinguishesFlickerFromTravel) {
+    makeTurnExit(e, false);
+    e.frame_count = WINDOW_SIZE;
+    e.gyr_0.setZero();
+    e.acc_0 = e.g;
+    decltype(e.featureBuf)::value_type image;
+    for (auto &track : e.f_manager.feature) {
+        image.second[track.feature_id].resize(2);
+        track.feature_per_frame.back().velocity.x() = .03;
+    }
+    e.updateStillness(image.second);
+    EXPECT_EQ(e.quietFrames, 1);
+    for (auto &track : e.f_manager.feature) {
+        auto &frame = track.feature_per_frame.back();
+        frame.velocity.setZero();
+        frame.point.x() += .004;
+        frame.pointRight.x() += .004;
+    }
+    e.updateStillness(image.second);
+    EXPECT_EQ(e.quietFrames, 0);
+}
+
+TEST_F(VioGuard, BriefStopPausesBothOutputsWithoutChangingOrigin) {
+    e.featureTracker.oakRectified = true;
+    validateStart();
+    e.quietFrames = 3;
+    e.Headers[WINDOW_SIZE] += .08;
+    e.Vs[WINDOW_SIZE].x() = .08;
+    ASSERT_TRUE(e.validateSolution());
+    EXPECT_FALSE(e.publishable());
+    EXPECT_EQ(e.weakFrames, 1);
+    EXPECT_EQ(e.resetReason.load(), nullptr);
+    e.Headers[WINDOW_SIZE] += .08;
+    e.Vs[WINDOW_SIZE].setZero();
+    ASSERT_TRUE(e.validateSolution());
+    EXPECT_TRUE(e.publishable());
+    EXPECT_EQ(e.epoch, 0);
+}
+
+TEST_F(VioGuard, PersistentStopDisagreementCannotResumeOnStaleMotion) {
+    e.featureTracker.oakRectified = true;
+    validateStart();
+    e.quietFrames = 3;
+    e.Vs[WINDOW_SIZE].x() = .08;
+    for (int n = 0; n < 7; ++n) {
+        e.Headers[WINDOW_SIZE] += .08;
+        ASSERT_TRUE(e.validateSolution());
+        EXPECT_FALSE(e.publishable());
+    }
+    e.Headers[WINDOW_SIZE] += .08;
+    EXPECT_FALSE(e.validateSolution());
+    EXPECT_STREQ("lost_tracks", e.resetReason.load());
+    EXPECT_FALSE(e.publishable());
+}
+
+TEST_F(VioGuard, TighterStandstillPriorNeedsAValidatedGyroReference) {
+    e.featureTracker.oakRectified = true;
+    e.frame_count = WINDOW_SIZE;
+    e.quietFrames = 3;
+    e.gyroReferenceValid = true;
+    auto cost = [&]() {
+        ceres::Problem problem;
+        auto *state = e.para_SpeedBias[WINDOW_SIZE];
+        std::fill_n(state, 9, 0.);
+        state[0] = .04;
+        e.addRoverPriors(problem);
+        double value = 0.;
+        EXPECT_TRUE(problem.Evaluate(ceres::Problem::EvaluateOptions{}, &value, nullptr, nullptr, nullptr));
+        return value;
+    };
+    const double cold = cost();
+    e.stableFrames = 8;
+    EXPECT_GT(cost(), 4 * cold);
+    e.Bgs[WINDOW_SIZE].x() = .018;
+    EXPECT_NEAR(cost(), cold, 1e-6);
+    e.Bgs[WINDOW_SIZE].setZero();
+    e.gyroReferenceValid = false;
+    EXPECT_NEAR(cost(), cold, 1e-6);
+    e.quietFrames = 2;
+    EXPECT_DOUBLE_EQ(cost(), 0.);
+}
+
+TEST_F(VioGuard, PredictsAUnitRotationAcrossAVisualPause) {
+    e.latest_time = 10.;
+    e.latest_Q.setIdentity();
+    e.latest_P.setZero();
+    e.latest_V.setZero();
+    e.latest_Ba.setZero();
+    e.latest_Bg.setZero();
+    e.latest_acc_0 = e.g;
+    const Vector3d omega(0., 0., 1.5);
+    e.latest_gyr_0 = omega;
+    for (int k = 1; k <= 50; ++k)
+        e.fastPredictIMU(10. + .005 * k, e.g, omega);
+    EXPECT_NEAR(e.latest_Q.norm(), 1., 1e-12);
+    EXPECT_NEAR(AngleAxisd(e.latest_Q).angle(), .375, 5e-6);
+    EXPECT_LT(e.latest_V.norm(), 1e-10);
+    EXPECT_LT(e.latest_P.norm(), 1e-10);
+}

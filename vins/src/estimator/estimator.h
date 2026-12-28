@@ -134,12 +134,16 @@ class Estimator
     bool readyToStart(double t, const map<int, vector<pair<int, Eigen::Matrix<double, 7, 1>>>> &image);
     bool haveMotionPrior(double t) const;
     bool checkMotionSeed();
+    bool tryMotionSeed(bool adjacent);
     bool motionStateValid() const;
+    bool stereoConfirmsTranslation() const;
     void rememberGravity(double t);
     void resetBackend();
     void reportHealth(double t, const char *state, const char *reason);
     void requestReset(const char *reason);
     bool validateSolution();
+    int validationFrames() const;
+    bool pendingStop() const;
     bool publishable() const;
     std::mutex mProcess;
     std::mutex mBuf;
@@ -171,7 +175,7 @@ class Estimator
 
     Matrix3d back_R0, last_R, last_R0;
     Vector3d back_P0, last_P, last_P0;
-    double Headers[(WINDOW_SIZE + 1)];
+    double Headers[(WINDOW_SIZE + 1)]{};
 
     IntegrationBase *pre_integrations[(WINDOW_SIZE + 1)]{};
     Vector3d acc_0, gyr_0;

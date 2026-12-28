@@ -9,6 +9,7 @@
  * Author: Qin Tong (qintonguav@gmail.com)
  *******************************************************/
 
+#include "featureTracker/rectified_stereo.h"
 #include <stdio.h>
 #include <queue>
 #include <map>
@@ -59,8 +60,9 @@ cv::Mat getImageFromMsg(const sensor_msgs::msg::Image::ConstSharedPtr &m)
 }
 
 // extract images with same timestamp from two topics
-void sync_process()
+void sync_process(bool oakRectified)
 {
+    oak::ExposureGuard exposure;
     double last_image = -1.0;
     while(rclcpp::ok())
     {
@@ -105,7 +107,8 @@ void sync_process()
             if(!image0.empty() && !image1.empty() && time > last_image)
             {
                 last_image = time;
-                estimator.inputImage(time, image0, image1);
+                if (!oakRectified || !exposure.skip(image0, time))
+                    estimator.inputImage(time, image0, image1);
             }
         }
         else
@@ -281,7 +284,7 @@ int main(int argc, char **argv)
     }
     
 
-    std::thread sync_thread{sync_process};
+    std::thread sync_thread{sync_process, estimator.featureTracker.oakRectified};
     rclcpp::spin(n);
     if (rclcpp::ok()) rclcpp::shutdown();
     sync_thread.join();

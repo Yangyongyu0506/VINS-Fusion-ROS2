@@ -10,6 +10,23 @@ constexpr double kStaticPriorLifetime = 20.;
 constexpr double kQuietFlow = .012;  // normalized image coordinates/s
 constexpr int kMinMotionPoints = 12;
 constexpr double kMaxBootstrapSpeed = .7;   // m/s for this skid-steer rover
+
+// Triangulate the previous raw stereo pair. The right y coordinate
+// supplies an independent consistency check.
+bool measuredPoint(const FeaturePerFrame &frame, const Matrix3d &toRight,
+                   const Vector3d &baseline, Vector3d &point)
+{
+    if (!frame.is_stereo) return false;
+    const Vector3d ray = toRight * frame.point;
+    const double denom = ray.x() - frame.pointRight.x() * ray.z();
+    if (denom <= 0.) return false;
+    const double depth = (frame.pointRight.x() * baseline.z() - baseline.x()) / denom;
+    if (!(depth > .20 && depth < 5.)) return false;
+    point = depth * frame.point;
+    const Vector3d right = toRight * point + baseline;
+    return right.z() > 0. &&
+           (right.hnormalized() - frame.pointRight.head<2>()).norm() * FOCAL_LENGTH <= 1.5;
+}
 }
 
 bool Estimator::haveMotionPrior(double t) const
@@ -112,29 +129,63 @@ bool Estimator::readyToStart(double t, const map<int, vector<pair<int, Eigen::Ma
 // integrated gyro before accepting a new initialization window.
 bool Estimator::checkMotionSeed()
 {
+    if (frame_count == 0) return true;
+    // The starting view may be poorly conditioned, especially at close
+    // range. Prefer the latest two stereo pairs if both ends can be verified.
+    if (featureTracker.oakRectified && frame_count > 1 && tryMotionSeed(true))
+        return true;
+    return tryMotionSeed(false);
+}
+
+bool Estimator::tryMotionSeed(bool adjacent)
+{
     const int k = frame_count;
-    if (k == 0) return true;
+    const Matrix3d toRight = ric[1].transpose() * ric[0];
+    const Vector3d baseline = ric[1].transpose() * (tic[0] - tic[1]);
     vector<cv::Point3f> points;
     vector<cv::Point2f> measurements;
+    vector<Vector2d> rightMeasurements;
     for (auto &track : f_manager.feature)
     {
         if (track.start_frame >= k || track.endFrame() != k) continue;
-        const auto &first = track.feature_per_frame.front();
-        if (!first.is_stereo || track.estimated_depth < .18 || track.estimated_depth > 12.) continue;
-        const Vector3d pt = ric[0] * (first.point * track.estimated_depth) + tic[0];
-        const Vector3d right = ric[1].transpose() * (pt - tic[1]);
-        if (!right.allFinite() || right.z() <= 0 ||
-            (right.hnormalized() - first.pointRight.head<2>()).norm() * FOCAL_LENGTH > 2.) continue;
-        const Vector3d xyz = Rs[track.start_frame] * pt + Ps[track.start_frame];
-        const auto &uv = track.feature_per_frame.back().point;
+        const auto &frames = track.feature_per_frame;
+        const auto &first = frames.front();
+        Vector3d point;
+        if (adjacent)
+        {
+            if (!frames.back().is_stereo ||
+                !measuredPoint(frames[frames.size() - 2], toRight, baseline, point)) continue;
+            rightMeasurements.push_back(frames.back().pointRight.head<2>());
+        }
+        else
+        {
+            if (!first.is_stereo || track.estimated_depth < .18 || track.estimated_depth > 12.) continue;
+            point = first.point * track.estimated_depth;
+            const Vector3d right = toRight * point + baseline;
+            if (!right.allFinite() || right.z() <= 0 ||
+                (right.hnormalized() - first.pointRight.head<2>()).norm() * FOCAL_LENGTH > 2.) continue;
+        }
+        const int anchor = adjacent ? k - 1 : track.start_frame;
+        const Vector3d xyz = Rs[anchor] * (ric[0] * point + tic[0]) + Ps[anchor];
+        const auto &uv = frames.back().point;
         points.emplace_back(xyz.x(), xyz.y(), xyz.z());
         measurements.emplace_back(uv.x(), uv.y());
     }
     if (points.size() < kMinMotionPoints) return false;
     cv::Mat rvec, tvec, R, inliers;
     const auto K = cv::Mat::eye(3, 3, CV_64F);
+    if (adjacent)
+    {
+        // Seed the iterative solve with the preintegration, leaving all six
+        // degrees of freedom free. Check its final rotation against the IMU.
+        const Matrix3d worldToCam = ric[0].transpose() * Rs[k].transpose();
+        const Vector3d offset = -worldToCam * Ps[k] - ric[0].transpose() * tic[0];
+        cv::eigen2cv(worldToCam, R);
+        cv::Rodrigues(R, rvec);
+        cv::eigen2cv(offset, tvec);
+    }
     if (!cv::solvePnPRansac(points, measurements, K, cv::noArray(), rvec, tvec,
-                            false, 80, 2.5 / FOCAL_LENGTH, .99, inliers) ||
+                            adjacent, 80, 2.5 / FOCAL_LENGTH, .99, inliers) ||
         inliers.rows < kMinMotionPoints || 2 * inliers.rows < static_cast<int>(points.size()))
         return false;
     cv::Rodrigues(rvec, R);
@@ -149,11 +200,80 @@ bool Estimator::checkMotionSeed()
         Eigen::AngleAxisd(Rs[k].transpose() * candidateR).angle() > .035 ||
         (candidateP - Ps[k - 1]).norm() > .02 + kMaxBootstrapSpeed * dt)
         return false;
+    if (adjacent)
+    {
+        int support = 0;
+        for (int j = 0; j < inliers.rows; ++j)
+        {
+            const int index = inliers.at<int>(j);
+            const auto &p = points[index];
+            const Vector3d left = rw * Vector3d(p.x, p.y, p.z) + tw;
+            const Vector3d right = toRight * left + baseline;
+            const auto &uv = measurements[index];
+            if (left.z() > 0. && right.z() > 0. &&
+                (left.hnormalized() - Vector2d(uv.x, uv.y)).norm() * FOCAL_LENGTH < 2.5 &&
+                (right.hnormalized() - rightMeasurements[index]).norm() * FOCAL_LENGTH < 2.5)
+                ++support;
+        }
+        if (support < kMinMotionPoints || 2 * support < static_cast<int>(points.size()))
+            return false;
+    }
     Rs[k] = candidateR;
     Ps[k] = candidateP;
     Vs[k] = (Ps[k] - Ps[k - 1]) / dt;
     if (k == 1) Vs[0] = Vs[k];
     return true;
+}
+
+// A quiet gyro after turning is compatible with both a stop and straight
+// travel. Require fresh binocular evidence for the latter. Do not reuse a
+// landmark depth optimized over the preceding turn.
+bool Estimator::stereoConfirmsTranslation() const
+{
+    const int i = WINDOW_SIZE;
+    const auto *imu = pre_integrations[i];
+    const double dt = Headers[i] - Headers[i - 1];
+    const Vector3d step = Ps[i] - Ps[i - 1];
+    if (!featureTracker.oakRectified || quietFrames || !imu ||
+        dt < .03 || dt > .18 || std::abs(dt - imu->sum_dt) > .005 ||
+        step.norm() < .08 * dt || (Vs[i] * dt - step).norm() > .003 + .25 * step.norm())
+        return false;
+
+    const Matrix3d toRight = ric[1].transpose() * ric[0];
+    const Vector3d baseline = ric[1].transpose() * (tic[0] - tic[1]);
+    const Matrix3d rotation = imu->delta_q.normalized().toRotationMatrix().transpose();
+    const Vector3d translation = ric[0].transpose() * Rs[i].transpose() * step;
+    int eligible = 0, votes = 0;
+    Vector2d low = Vector2d::Constant(1.), high = Vector2d::Constant(-1.);
+    for (const auto &track : f_manager.feature)
+    {
+        const auto &frames = track.feature_per_frame;
+        if (frames.size() < 2 || track.start_frame + static_cast<int>(frames.size()) != i + 1)
+            continue;
+        const auto &a = frames[frames.size() - 2];
+        const auto &b = frames.back();
+        Vector3d point;
+        if (!b.is_stereo || !measuredPoint(a, toRight, baseline, point)) continue;
+        const Vector3d oldPoint = ric[0] * point + tic[0];
+        const Vector3d rotated = ric[0].transpose() * (rotation * oldPoint - tic[0]);
+        const Vector3d moved = rotated - translation;
+        const Vector3d right = toRight * moved + baseline;
+        if (rotated.z() <= 0. || moved.z() <= 0. || right.z() <= 0.) continue;
+        const double signal = (rotated.hnormalized() - moved.hnormalized()).norm() * FOCAL_LENGTH;
+        if (signal < .8) continue;
+        ++eligible;
+        const double still = (rotated.hnormalized() - b.point.head<2>()).norm() * FOCAL_LENGTH;
+        const double error = (moved.hnormalized() - b.point.head<2>()).norm() * FOCAL_LENGTH;
+        const double rightError = (right.hnormalized() - b.pointRight.head<2>()).norm() * FOCAL_LENGTH;
+        if (error < 2. && rightError < 2. && error < .6 * std::min(still, signal))
+        {
+            ++votes;
+            low = low.cwiseMin(b.point.head<2>());
+            high = high.cwiseMax(b.point.head<2>());
+        }
+    }
+    return votes >= kMinMotionPoints && 2 * votes >= eligible &&
+           high.x() - low.x() > .25 && high.y() - low.y() > .12;
 }
 
 bool Estimator::motionStateValid() const
@@ -163,10 +283,21 @@ bool Estimator::motionStateValid() const
         std::abs(Vs[i].z()) > .12 || (Bgs[i] - priorGyroBias).norm() > .04 ||
         Bas[i].norm() > .65 || (Rs[i].transpose() * g + Bas[i] - priorGravity).norm() > .8)
         return false;
-    // A short PnP fit across the end of a turn can still predict lateral
-    // motion after a stop. Require a fresh window for either straight travel
-    // or a standstill. Never infer zero translation from quiet gyro alone.
     const auto *latest = pre_integrations[i];
+    // Braking can finish inside the very last 80 ms interval. Its mean
+    // rotation may still describe a turn while the gyro is already quiet.
+    // Never release that transition as the first pose of a new epoch.
+    if (featureTracker.oakRectified && stableFrames >= 7 && latest &&
+        latest->sum_dt > .03 && latest->gyr_buf.size() >= 4)
+    {
+        Vector3d tail = Vector3d::Zero();
+        for (size_t n = 0; n < 4; ++n)
+            tail += latest->gyr_buf[latest->gyr_buf.size() - 1 - n];
+        const double rate = 2. * latest->delta_q.vec().norm() / latest->sum_dt;
+        if (rate > .05 && (.25 * tail - priorGyroBias).norm() < std::min(.08, .5 * rate))
+            return false;
+    }
+    // A mixed turn/straight window needs direct evidence of continued travel.
     if (latest && latest->sum_dt > .03 &&
         2. * latest->delta_q.vec().norm() < .05 * latest->sum_dt)
     {
@@ -175,7 +306,10 @@ bool Estimator::motionStateValid() const
             const auto *prior = pre_integrations[j];
             if (prior && prior->sum_dt > .03 &&
                 2. * prior->delta_q.vec().norm() > .20 * prior->sum_dt)
-                return false;
+            {
+                if (!stereoConfirmsTranslation()) return false;
+                break;
+            }
         }
     }
     // A low-residual but inconsistent solve must not release stale predictions.
@@ -227,8 +361,14 @@ void Estimator::addRoverPriors(ceres::Problem &problem)
         problem.AddResidualBlock(new VectorPrior(6, gyroReference, .002), nullptr,
                                  para_SpeedBias[frame_count]);
     if (quietFrames >= 3)
-        problem.AddResidualBlock(new VectorPrior(0, Vector3d::Zero(), .012), nullptr,
-                                 para_SpeedBias[frame_count]);
+    {
+        // Use a tighter zero-velocity prior only during confirmed standstill
+        // with an independent gyro reference and an already validated pose.
+        const bool settled = featureTracker.oakRectified && gyroReferenceValid &&
+            stableFrames >= validationFrames() && (Bgs[frame_count] - gyroReference).norm() <= .010;
+        problem.AddResidualBlock(new VectorPrior(0, Vector3d::Zero(), settled ? .004 : .012),
+                                 nullptr, para_SpeedBias[frame_count]);
+    }
 }
 
 void Estimator::updateStillness(const map<int, vector<pair<int, Eigen::Matrix<double, 7, 1>>>> &image)
@@ -239,8 +379,15 @@ void Estimator::updateStillness(const map<int, vector<pair<int, Eigen::Matrix<do
     {
         if (track.start_frame >= frame_count || track.endFrame() != frame_count) continue;
         ++visible;
-        const auto &frame = track.feature_per_frame.back();
-        if (frame.velocity.norm() < kQuietFlow)
+        const auto &frames = track.feature_per_frame;
+        const auto &frame = frames.back();
+        // The frontend also tracks the intervening image. Prefer the longer
+        // two-image displacement to avoid testing 0.2 px against LK noise.
+        const double dt = Headers[frame_count] - Headers[frame_count - 1];
+        const bool lowFlow = dt > .06 && dt < .14 ?
+            (frame.point - frames[frames.size() - 2].point).head<2>().norm() < kQuietFlow * dt :
+            frame.velocity.norm() < kQuietFlow;
+        if (lowFlow)
         {
             ++quiet;
             // Far landmarks can look static during slow driving. On the OAK

@@ -10,6 +10,7 @@
  *******************************************************/
 
 #include "feature_tracker.h"
+#include "rectified_stereo.h"
 
 bool FeatureTracker::inBorder(const cv::Point2f &pt)
 {
@@ -129,11 +130,26 @@ map<int, vector<pair<int, Eigen::Matrix<double, 7, 1>>>> FeatureTracker::trackIm
         {
             TicToc t_o;
             
+            // Remove low-frequency brightness changes in both images when
+            // the previous frame had weak stereo support.
+            cv::Mat source = prev_img, target = cur_img;
+            if (oakRectified && prev_un_right_pts_map.size() <= oak::kStereoTarget)
+            {
+                const auto normalizePatch = [](const cv::Mat &image) {
+                    cv::Mat small, mean, output;
+                    cv::GaussianBlur(image, small, cv::Size(5, 5), 1.);
+                    cv::blur(image, mean, cv::Size(25, 25));
+                    cv::addWeighted(small, 1.4, mean, -1.4, 128., output);
+                    return output;
+                };
+                source = normalizePatch(prev_img);
+                target = normalizePatch(cur_img);
+            }
             vector<float> err;
             if(hasPrediction)
             {
                 cur_pts = predict_pts;
-                cv::calcOpticalFlowPyrLK(prev_img, cur_img, prev_pts, cur_pts, status, err, cv::Size(21, 21), 1, 
+                cv::calcOpticalFlowPyrLK(source, target, prev_pts, cur_pts, status, err, cv::Size(21, 21), 1,
                 cv::TermCriteria(cv::TermCriteria::COUNT+cv::TermCriteria::EPS, 30, 0.01), cv::OPTFLOW_USE_INITIAL_FLOW);
                 
                 int succ_num = 0;
@@ -143,16 +159,16 @@ map<int, vector<pair<int, Eigen::Matrix<double, 7, 1>>>> FeatureTracker::trackIm
                         succ_num++;
                 }
                 if (succ_num < 10)
-                cv::calcOpticalFlowPyrLK(prev_img, cur_img, prev_pts, cur_pts, status, err, cv::Size(21, 21), 3);
+                    cv::calcOpticalFlowPyrLK(source, target, prev_pts, cur_pts, status, err, cv::Size(21, 21), 3);
             }
             else
-                cv::calcOpticalFlowPyrLK(prev_img, cur_img, prev_pts, cur_pts, status, err, cv::Size(21, 21), 3);
+                cv::calcOpticalFlowPyrLK(source, target, prev_pts, cur_pts, status, err, cv::Size(21, 21), 3);
             // reverse check
             if(FLOW_BACK)
             {
                 vector<uchar> reverse_status;
                 vector<cv::Point2f> reverse_pts = prev_pts;
-                cv::calcOpticalFlowPyrLK(cur_img, prev_img, cur_pts, reverse_pts, reverse_status, err, cv::Size(21, 21), 1, 
+                cv::calcOpticalFlowPyrLK(target, source, cur_pts, reverse_pts, reverse_status, err, cv::Size(21, 21), 1,
                 cv::TermCriteria(cv::TermCriteria::COUNT+cv::TermCriteria::EPS, 30, 0.01), cv::OPTFLOW_USE_INITIAL_FLOW);
                 //cv::calcOpticalFlowPyrLK(cur_img, prev_img, cur_pts, reverse_pts, reverse_status, err, cv::Size(21, 21), 3); 
                 for(size_t i = 0; i < status.size(); i++)
@@ -289,7 +305,17 @@ map<int, vector<pair<int, Eigen::Matrix<double, 7, 1>>>> FeatureTracker::trackIm
                     cout << "mask is empty " << endl;
                 if (mask.type() != CV_8UC1)
                     cout << "mask type wrong " << endl;
-                cv::goodFeaturesToTrack(cur_img, n_pts, MAX_CNT - cur_pts.size(), 0.01, MIN_DIST, mask);
+                // Smooth the detection image when weak texture and noise
+                // would otherwise fill the entire feature budget.
+                if (oakRectified && !prev_pts.empty() &&
+                    (prev_un_right_pts_map.size() < oak::kStereoTrigger || n_max_cnt > MAX_CNT * 2 / 3))
+                {
+                    cv::Mat smoothed;
+                    cv::GaussianBlur(cur_img, smoothed, cv::Size(5, 5), 1.);
+                    cv::goodFeaturesToTrack(smoothed, n_pts, n_max_cnt, .003, MIN_DIST, mask, 5);
+                }
+                else
+                    cv::goodFeaturesToTrack(cur_img, n_pts, n_max_cnt, .01, MIN_DIST, mask);
                 // printf("good feature to track costs: %fms\n", t_t.toc());
             }
             else
@@ -432,6 +458,7 @@ map<int, vector<pair<int, Eigen::Matrix<double, 7, 1>>>> FeatureTracker::trackIm
                         d.x < 1. || d.x > 180. || std::abs(d.y) > 1.5)
                         status[j] = 0;
                 }
+                oak::recoverStereo(_img, _img1, cur_pts, cur_right_pts, status);
             }
             ids_right = ids;
             reduceVector(cur_right_pts, status);
